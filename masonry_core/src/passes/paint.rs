@@ -23,6 +23,12 @@ struct LayerCollector {
     layers: Vec<VisualLayer>,
     current_owner_id: WidgetId,
     transform: Affine,
+    /// Ferment patch: clips open in the current scene. A layer boundary inside
+    /// them closes them in the finished scene and opens them again in the
+    /// next, so every scene stays balanced.
+    clips: Vec<Clip>,
+    /// The current scene as started: only its reopened clips.
+    started: Scene,
 }
 
 impl LayerCollector {
@@ -32,6 +38,8 @@ impl LayerCollector {
             layers: Vec::new(),
             current_owner_id: root_id,
             transform,
+            clips: Vec::new(),
+            started: Scene::new(),
         }
     }
 
@@ -39,13 +47,30 @@ impl LayerCollector {
         &mut self.current_scene
     }
 
+    fn push_clip(&mut self, clip: Clip) {
+        self.current_scene.push_clip(clip.clone());
+        self.clips.push(clip);
+    }
+
+    fn pop_clip(&mut self) {
+        self.current_scene.pop_clip();
+        self.clips.pop();
+    }
+
     fn finish_current_layer(&mut self, allow_empty: bool) {
-        let empty_scene = Scene::new();
-        if !allow_empty && self.current_scene == empty_scene {
+        if !allow_empty && self.current_scene == self.started {
             return;
         }
 
-        let scene = std::mem::replace(&mut self.current_scene, empty_scene);
+        for _ in &self.clips {
+            self.current_scene.pop_clip();
+        }
+        let mut next = Scene::new();
+        for clip in &self.clips {
+            next.push_clip(clip.clone());
+        }
+        self.started = next.clone();
+        let scene = std::mem::replace(&mut self.current_scene, next);
         self.layers.push(VisualLayer {
             kind: VisualLayerKind::Scene(scene),
             transform: self.transform,
@@ -95,8 +120,12 @@ fn paint_widget(
     // TODO - Handle damage regions
     // https://github.com/linebender/xilem/issues/789
 
-    state.paint_layer_mode = PaintLayerMode::Inline;
     if (state.request_pre_paint || state.request_paint || state.request_post_paint) && !is_stashed {
+        // Ferment patch: reset only for a widget that paints now. One whose
+        // cached scenes are reused keeps the mode it set when it painted, so
+        // an `External` placeholder does not drop out on frames it is not
+        // repainted.
+        state.paint_layer_mode = PaintLayerMode::Inline;
         let diagnostic_start = global_state
             .repaint_debug
             .as_ref()
@@ -197,7 +226,7 @@ fn paint_widget(
 
         if let Some(clip) = state.clip_path {
             // The clip path is stored in border-box space, so need to use that transform.
-            layer_collector.scene_mut().push_clip(Clip::Fill {
+            layer_collector.push_clip(Clip::Fill {
                 transform: border_box_to_layer_transform,
                 shape: Geometry::Rect(clip),
                 fill_rule: Fill::NonZero,
@@ -257,7 +286,7 @@ fn paint_widget(
         }
 
         if has_clip {
-            layer_collector.scene_mut().pop_clip();
+            layer_collector.pop_clip();
         }
 
         let Some((_, _, post_scene)) = &mut scene_cache.get(&id) else {
@@ -282,7 +311,12 @@ fn paint_widget(
     }
 
     if paint_as_external {
-        layer_collector.push_external_layer(id, state.border_box());
+        // Ferment patch: in layer coordinates, as `VisualLayerKind::External`
+        // documents, not the widget's own.
+        layer_collector.push_external_layer(
+            id,
+            border_box_to_layer_transform.transform_rect_bbox(state.border_box()),
+        );
     }
 
     if matches!(
