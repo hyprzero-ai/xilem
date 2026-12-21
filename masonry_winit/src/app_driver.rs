@@ -158,6 +158,16 @@ pub trait AppDriver {
     /// Called when Masonry has created its WGPU device.
     fn on_wgpu_ready(&mut self, _wgpu: &WgpuContext<'_>) {}
 
+    /// Supply an application renderer for a prepared frame on the window's device.
+    /// Returning `None` selects Masonry's configured backend.
+    fn render_window(
+        &mut self,
+        _target: masonry_imaging::texture_render::RenderTarget<'_>,
+        _frame: masonry_imaging::PreparedFrame<'_>,
+    ) -> Option<Result<(), Box<dyn std::error::Error>>> {
+        None
+    }
+
     /// Ferment patch: the native layers that show a window's `External`
     /// widgets changed — one appeared, moved, was resized or went away.
     /// `layers` is the window's full current list, in painter order; a window

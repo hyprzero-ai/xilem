@@ -908,6 +908,7 @@ impl MasonryState {
             frame,
             &self.render_cx,
             &mut self.renderer,
+            app_driver,
             self.async_presentation,
         );
         window.shown = shown.then_some(base_color);
@@ -926,6 +927,7 @@ impl MasonryState {
         frame: PreparedFrame<'_>,
         render_cx: &RenderContext,
         renderer: &mut ImagingRenderer,
+        app_driver: &mut dyn AppDriver,
         async_presentation: bool,
     ) -> bool {
         let dev_id = surface.dev_id;
@@ -945,16 +947,19 @@ impl MasonryState {
             backend = ImagingRenderer::BACKEND_NAME
         )
         .entered();
-        if let Err(err) = renderer.render_to_texture(
-            ImagingRenderTarget {
-                adapter: &render_cx.devices[dev_id].adapter,
-                device,
-                queue,
-                texture: &surface.target_texture,
-                view: &surface.target_view,
-            },
-            frame,
-        ) {
+        let target = ImagingRenderTarget {
+            adapter: &render_cx.devices[dev_id].adapter,
+            device,
+            queue,
+            texture: &surface.target_texture,
+            view: &surface.target_view,
+        };
+        let result = app_driver.render_window(target, frame).unwrap_or_else(|| {
+            renderer
+                .render_to_texture(target, frame)
+                .map_err(Into::into)
+        });
+        if let Err(err) = result {
             tracing::error!(
                 backend = ImagingRenderer::BACKEND_NAME,
                 "Couldn't render Masonry content into target texture: {err}"
