@@ -357,6 +357,8 @@ pub(crate) fn run_layout_on(
     if !state.needs_layout() && state.layout_border_box_size == border_box_size {
         // We reset this to false to mark that the current widget has been visited.
         state.request_layout = false;
+        // This widget keeps its layout; a boundary below it may still need its own.
+        run_boundary_layouts(global_state, property_arena, widget, state, children);
         return;
     }
     state.layout_border_box_size = border_box_size;
@@ -446,6 +448,8 @@ pub(crate) fn run_layout_on(
 
     state.request_layout = false;
     state.set_needs_layout(false);
+    // Every unstashed child was visited above, and with it each boundary below.
+    state.needs_boundary_layout = false;
     state.is_expecting_place_child_call = true;
 
     #[cfg(debug_assertions)]
@@ -502,16 +506,56 @@ fn clear_layout_flags(node: ArenaMut<'_, WidgetArenaNode>) {
     let state = &mut node.item.state;
     let id = state.id;
 
-    // If `needs_layout` is false, no descendant has layout flags set.
-    if !state.needs_layout() {
+    // If neither flag is set, no descendant has layout flags set.
+    if !state.needs_layout() && !state.needs_boundary_layout {
         return;
     }
 
     state.set_needs_layout(false);
+    state.needs_boundary_layout = false;
     state.request_layout = false;
 
     recurse_on_children(id, widget, children, |node| {
         clear_layout_flags(node);
+    });
+}
+
+// --- MARK: BOUNDARIES
+/// Runs layout for each layout boundary below `widget` that needs it, at its
+/// current size and position, without calling `layout` on the widgets between.
+/// (Local patch; see `LayoutCtx::set_layout_boundary`.)
+fn run_boundary_layouts(
+    global_state: &mut RenderRootState,
+    property_arena: &PropertyArena,
+    widget: &dyn Widget,
+    state: &mut WidgetState,
+    children: tree_arena::ArenaMutList<'_, WidgetArenaNode>,
+) {
+    if !state.needs_boundary_layout {
+        return;
+    }
+    state.needs_boundary_layout = false;
+    recurse_on_children(state.id, widget, children, |mut node| {
+        if node.item.state.is_explicitly_stashed {
+            clear_layout_flags(node);
+            return;
+        }
+        if node.item.state.is_layout_boundary && node.item.state.needs_layout() {
+            let size = node.item.state.layout_border_box_size;
+            run_layout_on(global_state, property_arena, node.reborrow_mut(), size);
+            // Its parent placed it before and is not asked again.
+            node.item.state.is_expecting_place_child_call = false;
+        } else {
+            let children = node.children.reborrow_mut();
+            run_boundary_layouts(
+                global_state,
+                property_arena,
+                &*node.item.widget,
+                &mut node.item.state,
+                children,
+            );
+        }
+        state.merge_up(&mut node.item.state);
     });
 }
 
@@ -543,6 +587,18 @@ pub(crate) fn place_widget(child_state: &mut WidgetState, origin: Point, scale_f
 /// See the [passes documentation](crate::doc::pass_system#layout-pass).
 pub(crate) fn run_layout_pass(root: &mut RenderRoot) {
     if !root.root_state().needs_layout() {
+        if root.root_state().needs_boundary_layout {
+            let _span = info_span!("layout").entered();
+            root.global_state.needs_pointer_pass = true;
+            let node = root.widget_arena.get_node_mut(root.root_id());
+            run_boundary_layouts(
+                &mut root.global_state,
+                &root.property_arena,
+                &*node.item.widget,
+                &mut node.item.state,
+                node.children,
+            );
+        }
         return;
     }
 

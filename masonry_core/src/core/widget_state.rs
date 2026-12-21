@@ -187,6 +187,12 @@ pub(crate) struct WidgetState {
     pub(crate) request_layout: bool,
     /// This widget or a descendant explicitly requested layout
     needs_layout: bool,
+    /// The parent chose this widget's size and position without regard to its
+    /// content: a layout request inside it re-runs layout from this widget and
+    /// leaves the ancestors' layout alone. (Local patch.)
+    pub(crate) is_layout_boundary: bool,
+    /// A layout boundary below this widget needs layout. (Local patch.)
+    pub(crate) needs_boundary_layout: bool,
     /// Cached measurement results.
     pub(crate) measurement_cache: MeasurementCache,
 
@@ -323,6 +329,8 @@ impl WidgetState {
             is_expecting_place_child_call: false,
             request_layout: true,
             needs_layout: true,
+            is_layout_boundary: false,
+            needs_boundary_layout: false,
             measurement_cache: MeasurementCache::new(),
             request_compose: true,
             needs_compose: true,
@@ -375,10 +383,17 @@ impl WidgetState {
     // mutated anymore. This method may start doing so again in the future, so keep taking &mut for
     // now.
     pub(crate) fn merge_up(&mut self, child_state: &mut Self) {
-        if child_state.needs_layout {
-            self.measurement_cache.clear();
+        if child_state.is_layout_boundary {
+            // Its content cannot change this widget's measurement or layout.
+            self.needs_boundary_layout |=
+                child_state.needs_layout | child_state.needs_boundary_layout;
+        } else {
+            if child_state.needs_layout {
+                self.measurement_cache.clear();
+            }
+            self.needs_layout |= child_state.needs_layout;
+            self.needs_boundary_layout |= child_state.needs_boundary_layout;
         }
-        self.needs_layout |= child_state.needs_layout;
         self.needs_compose |= child_state.needs_compose;
         self.needs_paint |= child_state.needs_paint;
         self.needs_anim |= child_state.needs_anim;
@@ -514,6 +529,7 @@ impl WidgetState {
 
     pub(crate) fn needs_rewrite_passes(&self) -> bool {
         self.needs_layout
+            || self.needs_boundary_layout
             || self.needs_compose
             || self.needs_update_disabled
             || self.needs_update_stashed

@@ -939,6 +939,25 @@ impl LayoutCtx<'_> {
         place_widget(child_state, child_origin, scale_factor);
     }
 
+    /// Declares whether `child` is a layout boundary. (Local patch.)
+    ///
+    /// A boundary's size and position are chosen by this widget without regard to the
+    /// child's content: this widget does not measure it and reads none of its baselines.
+    /// A layout request inside the boundary then re-runs layout from the boundary, at
+    /// its current size and position, and does not call [`layout`] on its ancestors.
+    ///
+    /// When this widget wants another size or position for the child, it requests
+    /// its own layout as usual.
+    ///
+    /// [`layout`]: Widget::layout
+    pub fn set_layout_boundary(
+        &mut self,
+        child: &mut WidgetPod<impl Widget + ?Sized>,
+        boundary: bool,
+    ) {
+        self.get_child_state_mut(child).is_layout_boundary = boundary;
+    }
+
     /// Sets explicit paint [`Insets`] for this widget.
     ///
     /// The argument is an [`Insets`] struct that indicates where your widget will overpaint,
