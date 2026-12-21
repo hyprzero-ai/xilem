@@ -94,8 +94,9 @@ fn run_event_pass<E>(
         let parent_id = root.widget_arena.parent_of(widget_id);
         let mut node = root.widget_arena.get_node_mut(widget_id);
 
-        if skip_if_disabled && node.item.state.is_disabled {
-            // If the widget is disabled, we skip it and bubble to its parent.
+        if skip_if_disabled && (node.item.state.is_disabled || node.item.state.is_inert) {
+            // Block disabled/inert input before child delivery, but still let
+            // the existing cancellation paths retire capture and IME sessions.
             target_widget_id = parent_id;
             continue;
         }

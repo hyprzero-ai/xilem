@@ -1459,6 +1459,14 @@ impl_context_method!(
             self.widget_state.is_disabled
         }
 
+        /// Whether this widget or an ancestor is temporarily inert.
+        ///
+        /// Inert widgets cannot receive input or focus, but retain their normal
+        /// appearance. This is independent of [`is_disabled`](Self::is_disabled).
+        pub fn is_inert(&self) -> bool {
+            self.widget_state.is_inert
+        }
+
         /// Whether this widget is [stashed].
         ///
         /// [stashed]: crate::doc::masonry_concepts#stashed
@@ -1660,6 +1668,21 @@ impl_context_method!(
         pub fn set_disabled(&mut self, disabled: bool) {
             self.widget_state.needs_update_disabled = true;
             self.widget_state.is_explicitly_disabled = disabled;
+        }
+
+        /// Temporarily blocks input and focus in this subtree without disabled styling.
+        ///
+        /// Inherited in the same update pass as disabled state. Setting `false`
+        /// does not override an inert ancestor or a widget's own disabled state.
+        /// Active pointer capture and text/IME focus are cancelled normally;
+        /// cancellation events are still delivered so widgets can clean up.
+        /// Accessibility reports temporary unavailability. Authoritative widget
+        /// mutations and rendering remain live.
+        pub fn set_inert(&mut self, inert: bool) {
+            if self.widget_state.is_explicitly_inert != inert {
+                self.widget_state.needs_update_disabled = true;
+                self.widget_state.is_explicitly_inert = inert;
+            }
         }
 
         /// Sets the local transform for this widget.

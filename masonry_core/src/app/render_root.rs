@@ -967,7 +967,7 @@ impl RenderRoot {
     }
 
     /// Checks whether the given id points to a widget that is "interactive".
-    /// i.e. not disabled or stashed.
+    /// i.e. not disabled, inert or stashed.
     /// Only interactive widgets can have text focus or pointer capture.
     pub(crate) fn is_still_interactive(&self, id: WidgetId) -> bool {
         let Some(node) = self.widget_arena.nodes.find(id) else {
@@ -975,7 +975,7 @@ impl RenderRoot {
         };
         let state = &node.item.state;
 
-        !state.is_stashed && !state.is_disabled
+        !state.is_stashed && !state.is_disabled && !state.is_inert
     }
 
     /// Returns the [`WidgetId`] of the [focused widget](crate::doc::masonry_concepts#text-focus).

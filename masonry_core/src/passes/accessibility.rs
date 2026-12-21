@@ -125,13 +125,13 @@ fn build_access_node(
 
     // Note - The values returned by these methods can be modified by other passes.
     // When that happens, the other pass should set flags to request an accessibility pass.
-    if ctx.is_disabled() {
+    if ctx.is_disabled() || ctx.is_inert() {
         node.set_disabled();
     }
     if ctx.widget_state.clip_path.is_some() {
         node.set_clips_children();
     }
-    if ctx.accepts_focus() && !ctx.is_disabled() {
+    if ctx.accepts_focus() && !ctx.is_disabled() && !ctx.is_inert() {
         node.add_action(accesskit::Action::Focus);
     }
     if ctx.is_focus_target() {

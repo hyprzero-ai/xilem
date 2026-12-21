@@ -305,6 +305,7 @@ fn update_disabled_for_widget(
     property_arena: &PropertyArena,
     node: ArenaMut<'_, WidgetArenaNode>,
     parent_disabled: bool,
+    parent_inert: bool,
 ) {
     let mut children = node.children;
     let widget = &mut *node.item.widget;
@@ -316,7 +317,8 @@ fn update_disabled_for_widget(
     let _span = enter_span(state);
 
     let disabled = state.is_explicitly_disabled || parent_disabled;
-    if !state.needs_update_disabled && disabled == state.is_disabled {
+    let inert = state.is_explicitly_inert || parent_inert;
+    if !state.needs_update_disabled && disabled == state.is_disabled && inert == state.is_inert {
         return;
     }
 
@@ -345,6 +347,13 @@ fn update_disabled_for_widget(
         state.needs_accessibility = true;
     }
 
+    if inert != state.is_inert {
+        state.is_inert = inert;
+        state.needs_update_focusable = true;
+        state.request_accessibility = true;
+        state.needs_accessibility = true;
+    }
+
     state.needs_update_disabled = false;
 
     let parent_state = state;
@@ -355,6 +364,7 @@ fn update_disabled_for_widget(
             property_arena,
             node.reborrow_mut(),
             disabled,
+            inert,
         );
         parent_state.merge_up(&mut node.item.state);
     });
@@ -363,7 +373,7 @@ fn update_disabled_for_widget(
 pub(crate) fn run_update_disabled_pass(root: &mut RenderRoot) {
     let _span = info_span!("update_disabled").entered();
 
-    // If a widget was enabled or disabled, the pointer icon may need to change.
+    // Disabled or inert changes may cancel capture and change the pointer icon.
     if root.root_state().needs_update_disabled {
         root.global_state.needs_pointer_pass = true;
     }
@@ -374,6 +384,7 @@ pub(crate) fn run_update_disabled_pass(root: &mut RenderRoot) {
         &root.property_arena.default_properties,
         &root.property_arena,
         root_node,
+        false,
         false,
     );
 }
@@ -484,7 +495,7 @@ fn update_focusable_for_widget(node: ArenaMut<'_, WidgetArenaNode>) {
 
     state.descendant_is_focusable = false;
 
-    if state.accepts_focus && !state.is_disabled && !state.is_stashed {
+    if state.accepts_focus && !state.is_disabled && !state.is_inert && !state.is_stashed {
         state.descendant_is_focusable = true;
     }
 
@@ -955,9 +966,9 @@ pub(crate) fn run_update_pointer_pass(root: &mut RenderRoot) {
             next_hovered_widget = None;
         }
     }
-    // Check if hovered widget is disabled
+    // Disabled and temporarily inert widgets cannot be hovered.
     if let Some(id) = next_hovered_widget
-        && root.widget_arena.get_state(id).is_disabled
+        && (root.widget_arena.get_state(id).is_disabled || root.widget_arena.get_state(id).is_inert)
     {
         next_hovered_widget = None;
     }

@@ -216,7 +216,7 @@ pub(crate) struct WidgetState {
     /// An animation must run on this widget or a descendant
     pub(crate) needs_anim: bool,
 
-    /// This widget or a descendant changed its `is_explicitly_disabled` value
+    /// This widget or a descendant changed its explicit disabled or inert state.
     pub(crate) needs_update_disabled: bool,
     /// This widget or a descendant changed its `is_explicitly_stashed` value
     pub(crate) needs_update_stashed: bool,
@@ -238,6 +238,11 @@ pub(crate) struct WidgetState {
     pub(crate) is_explicitly_disabled: bool,
     /// This widget or an ancestor has been disabled.
     pub(crate) is_disabled: bool,
+
+    /// This widget has been temporarily blocked without disabled styling.
+    pub(crate) is_explicitly_inert: bool,
+    /// This widget or an ancestor has been made inert.
+    pub(crate) is_inert: bool,
 
     /// This widget has been stashed.
     pub(crate) is_explicitly_stashed: bool,
@@ -340,6 +345,8 @@ impl WidgetState {
 
             is_explicitly_disabled: options.disabled,
             is_disabled: false,
+            is_explicitly_inert: false,
+            is_inert: false,
             is_explicitly_stashed: false,
             is_stashed: false,
             has_hovered: false,
