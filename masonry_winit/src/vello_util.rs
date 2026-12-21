@@ -57,6 +57,19 @@ pub(crate) struct DeviceHandle {
     pub queue: wgpu::Queue,
 }
 
+/// The graphics card windows draw on: PCI vendor and device ID, and name.
+/// (Local patch.)
+static CHOSEN_CARD: std::sync::OnceLock<(u32, u32, String)> = std::sync::OnceLock::new();
+
+/// Draw every window on this graphics card: the adapter with these PCI vendor
+/// and device IDs, or with this name where the graphics API reports no IDs
+/// (Metal reports zeros). Set once, before the first window; `false` when a
+/// card was already chosen. `WGPU_ADAPTER_NAME` still overrides it. (Local
+/// patch.)
+pub fn choose_card(vendor: u32, device: u32, name: &str) -> bool {
+    CHOSEN_CARD.set((vendor, device, name.to_owned())).is_ok()
+}
+
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
     pub(crate) fn new(display: OwnedDisplayHandle) -> Self {
@@ -308,10 +321,35 @@ impl RenderContext {
 
     /// Creates a compatible device handle id.
     async fn new_device(&mut self, compatible_surface: Option<&Surface<'_>>) -> Option<usize> {
-        let adapter =
-            wgpu::util::initialize_adapter_from_env_or_default(&self.instance, compatible_surface)
+        // The chosen card when it can present to this surface; otherwise the
+        // usual choice, which `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` steer.
+        let chosen = match CHOSEN_CARD.get() {
+            Some((vendor, device, name)) if std::env::var_os("WGPU_ADAPTER_NAME").is_none() => self
+                .instance
+                .enumerate_adapters(wgpu::Backends::all())
                 .await
-                .ok()?;
+                .into_iter()
+                .find(|adapter| {
+                    let info = adapter.get_info();
+                    let card =
+                        if (*vendor, *device) == (0, 0) || (info.vendor, info.device) == (0, 0) {
+                            info.name.trim() == name
+                        } else {
+                            (info.vendor, info.device) == (*vendor, *device)
+                        };
+                    card && compatible_surface.is_none_or(|s| adapter.is_surface_supported(s))
+                }),
+            _ => None,
+        };
+        let adapter = match chosen {
+            Some(adapter) => adapter,
+            None => wgpu::util::initialize_adapter_from_env_or_default(
+                &self.instance,
+                compatible_surface,
+            )
+            .await
+            .ok()?,
+        };
         let supported_features = adapter.features();
         let required_limits = match &self.requested_limits {
             WgpuLimits::Default => wgpu::Limits::default(),
