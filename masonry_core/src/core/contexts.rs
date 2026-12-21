@@ -497,6 +497,45 @@ impl EventCtx<'_> {
     }
 }
 
+// Modal hosts use the ordinary native focus order inside one owned subtree.
+impl_context_method!(MutateCtx<'_>, ActionCtx<'_>, EventCtx<'_>, {
+    /// Move focus within a child subtree, wrapping at its bounds. Inert, disabled
+    /// and stashed descendants are excluded, just as in ordinary Tab navigation.
+    pub fn focus_within(&mut self, child: WidgetId, forward: bool) {
+        fn collect(node: tree_arena::ArenaRef<'_, WidgetArenaNode>, ids: &mut Vec<WidgetId>) {
+            let state = &node.item.state;
+            if state.is_disabled || state.is_inert || state.is_stashed {
+                return;
+            }
+            if state.accepts_focus {
+                ids.push(state.id);
+            }
+            for id in node.item.widget.children_ids() {
+                if let Some(child) = node.children.item(id) {
+                    collect(child, ids);
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        if let Some(node) = self.children.item(child) {
+            collect(node, &mut ids);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let current = self.global_state.focused_widget.and_then(|id| {
+            ids.iter().position(|candidate| *candidate == id)
+        });
+        let next = match current {
+            Some(index) if forward => (index + 1) % ids.len(),
+            Some(index) => (index + ids.len() - 1) % ids.len(),
+            None if forward => 0,
+            None => ids.len() - 1,
+        };
+        self.global_state.next_focused_widget = Some(ids[next]);
+    }
+});
+
 // Methods shared by event and action handling.
 impl_context_method!(ActionCtx<'_>, EventCtx<'_>, {
     /// Sends a signal to parent widgets to scroll this widget's border-box into view.
