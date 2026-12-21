@@ -83,6 +83,9 @@ pub struct NewWindow {
     pub root_widget: NewWidget<dyn Widget>,
     /// The base color of the window.
     pub base_color: Color,
+    /// Ferment patch: `External` placeholders of this window may become native
+    /// layers (see [`crate::external_layers::enable`]).
+    pub native_layers: bool,
 }
 
 impl NewWindow {
@@ -110,7 +113,15 @@ impl NewWindow {
             attributes,
             root_widget,
             base_color: Color::BLACK,
+            native_layers: true,
         }
+    }
+
+    /// Ferment patch: a window that never shows a native layer. On Windows its
+    /// swap chain is then made for the window itself.
+    pub fn without_native_layers(mut self) -> Self {
+        self.native_layers = false;
+        self
     }
 
     /// Sets the base color of the new window.
@@ -144,6 +155,15 @@ pub struct Window {
     shown: Option<Color>,
     #[cfg(target_os = "macos")]
     native_layers: crate::external_layers::NativeLayers,
+    #[cfg(target_os = "windows")]
+    native_layers: crate::composition::NativeLayers,
+    /// The tree of this window's visual and its native layers. It outlives a
+    /// surface (a minimized window has none): a window takes only one.
+    #[cfg(target_os = "windows")]
+    composition: Option<crate::composition::Composition>,
+    /// Make that tree with the window's first surface.
+    #[cfg(target_os = "windows")]
+    composed: bool,
 }
 
 /// Coalesce dirty redraw requests onto the window's display cadence. This
@@ -264,7 +284,11 @@ impl Window {
             frame_pace: FramePace::default(),
             submitted_frames: 0,
             shown: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_os = "windows")]
+            composition: None,
+            #[cfg(target_os = "windows")]
+            composed: false,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_layers: Default::default(),
         }
     }
@@ -339,8 +363,11 @@ pub struct MasonryState {
     /// driver's callbacks of an event return (`handle_signals` ends every
     /// event that calls them), the app learns that their layers went away
     /// (see `report_closed_layers`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     closed_with_layers: Vec<WindowId>,
+    /// Ferment patch: the app knows that there are no native layers any more.
+    #[cfg(target_os = "windows")]
+    layers_lost: bool,
 }
 
 // TODO - Merge into MasonryState?
@@ -545,8 +572,10 @@ impl MasonryState {
             exit: false,
             new_windows,
             need_first_frame: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             closed_with_layers: Vec::new(),
+            #[cfg(target_os = "windows")]
+            layers_lost: false,
         }
     }
 
@@ -721,7 +750,11 @@ impl MasonryState {
         #[cfg(not(target_os = "ios"))]
         let size = handle.inner_size();
 
-        let window = Window::new(
+        #[cfg_attr(
+            not(target_os = "windows"),
+            expect(unused_mut, reason = "set on Windows")
+        )]
+        let mut window = Window::new(
             new_window.id,
             handle,
             adapter,
@@ -732,6 +765,10 @@ impl MasonryState {
             size,
             scale_factor,
         );
+        #[cfg(target_os = "windows")]
+        {
+            window.composed = new_window.native_layers;
+        }
 
         tracing::debug!(window_id = window.id.trace(), handle=?handle_id, "creating window");
         self.window_id_to_handle_id.insert(window.id, handle_id);
@@ -755,7 +792,7 @@ impl MasonryState {
         }
         self.surfaces.remove(&window_id);
         let window = self.windows.remove(&window_id).unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if !window.native_layers.is_empty() {
             self.closed_with_layers.push(window.id);
         }
@@ -769,6 +806,8 @@ impl MasonryState {
     // --- MARK: REDRAW
     fn redraw(&mut self, handle_id: HandleId, app_driver: &mut dyn AppDriver) {
         let _span = info_span!("redraw");
+        #[cfg(target_os = "windows")]
+        self.report_lost_layers(app_driver);
 
         let window = self.windows.get_mut(&handle_id).unwrap();
         let size = window.render_root.size();
@@ -911,6 +950,25 @@ impl MasonryState {
             } else {
                 wgpu::PresentMode::AutoVsync
             };
+            #[cfg(target_os = "windows")]
+            let surface = match create_composed_surface(&mut self.render_cx, window, size, mode) {
+                Some(surface) => surface,
+                None => {
+                    if window.composed && !crate::external_layers::enabled() {
+                        // Before this window paints; the others repaint once
+                        // `report_lost_layers` runs.
+                        window.composed = false;
+                        app_driver.on_native_layers_lost();
+                        if !window.native_layers.is_empty() {
+                            repaint_layers(window);
+                            window.native_layers = Default::default();
+                            self.closed_with_layers.push(window.id);
+                        }
+                    }
+                    create_surface(&mut self.render_cx, window.handle.clone(), size, mode)
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
             let surface = create_surface(&mut self.render_cx, window.handle.clone(), size, mode);
             let dev_id = surface.dev_id;
             self.surfaces.insert(handle_id, surface);
@@ -994,6 +1052,11 @@ impl MasonryState {
                 }
             }
         }
+        // What changes in the layers from here on shows with this frame.
+        #[cfg(target_os = "windows")]
+        if let Some(composition) = &window.composition {
+            composition.hold();
+        }
         let (visual_layers, tree_update) = window.render_root.redraw();
         // Ferment patch: `External` placeholders become transparent holes in
         // painter order; their native layers sit under the window's layer.
@@ -1012,8 +1075,8 @@ impl MasonryState {
         let above = |widget| sources.contains_key(&widget);
         let holes = crate::external_layers::holes(&visual_layers.layers, &above);
         let overlays = crate::external_layers::overlays(&visual_layers.layers, &holes);
-        #[cfg(target_os = "macos")]
-        if let Some(window_layer) = RenderContext::window_layer(surface) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
             let mut placeholders =
                 crate::external_layers::placeholders(&visual_layers.layers, &above);
             // In-window dialogs can make the editor inert without adding a
@@ -1030,13 +1093,34 @@ impl MasonryState {
             } else {
                 window.render_root.upper_layer_bounds()
             };
-            if let Some(layers) = window.native_layers.sync(
-                &window_layer,
-                &placeholders,
-                &sources,
-                occluders,
-                window.handle.scale_factor(),
-            ) {
+            #[cfg(target_os = "macos")]
+            let layers = RenderContext::window_layer(surface).and_then(|window_layer| {
+                window.native_layers.sync(
+                    &window_layer,
+                    &placeholders,
+                    &sources,
+                    occluders,
+                    window.handle.scale_factor(),
+                )
+            });
+            #[cfg(target_os = "windows")]
+            let layers = window.composition.as_ref().and_then(|composition| {
+                window.native_layers.sync(
+                    composition,
+                    crate::composition::Gpu {
+                        instance: &self.render_cx.instance,
+                        device: &self.render_cx.devices[surface.dev_id],
+                    },
+                    &placeholders,
+                    &sources,
+                    occluders,
+                    window.handle.scale_factor(),
+                )
+            });
+            if let Some(layers) = layers {
+                // A presenter asks for the screen's rate with its first frame.
+                #[cfg(target_os = "windows")]
+                window.native_layers.refresh_screen(&window.handle);
                 app_driver.on_external_layers(window.id, &layers);
             }
         }
@@ -1067,6 +1151,12 @@ impl MasonryState {
             drawable.take(),
         );
         window.shown = shown.then_some(base_color);
+        // The layers move with the frame that leaves room for them. Without one
+        // they wait for the next.
+        #[cfg(target_os = "windows")]
+        if shown && let Some(composition) = &window.composition {
+            composition.commit();
+        }
         #[cfg(target_os = "windows")]
         if shown && let Some(slots) = surface.slots.as_mut() {
             slots.free = false;
@@ -1363,12 +1453,28 @@ impl MasonryState {
     /// Ferment patch: each window closed while it showed native layers reports
     /// an empty list once, so the host stops presenting into them.
     fn report_closed_layers(&mut self, app_driver: &mut dyn AppDriver) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         for window in std::mem::take(&mut self.closed_with_layers) {
             app_driver.on_external_layers(window, &[]);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = app_driver;
+    }
+
+    /// Ferment patch: once native layers are lost, the app draws its pictures
+    /// in its windows, and each widget that left its place to a layer paints.
+    #[cfg(target_os = "windows")]
+    fn report_lost_layers(&mut self, app_driver: &mut dyn AppDriver) {
+        if crate::external_layers::enabled() || std::mem::replace(&mut self.layers_lost, true) {
+            return;
+        }
+        app_driver.on_native_layers_lost();
+        for window in self.windows.values_mut() {
+            if !window.native_layers.is_empty() {
+                repaint_layers(window);
+                window.handle.request_redraw();
+            }
+        }
     }
 
     // --- MARK: DEVICE_EVENT
@@ -1451,6 +1557,27 @@ impl MasonryState {
                 .native_layers
                 .refresh_overlays(window.handle.scale_factor());
             window.native_layers.refresh_headroom(false);
+        }
+        #[cfg(target_os = "windows")]
+        for (handle, window) in &mut self.windows {
+            let (Some(composition), Some(surface)) =
+                (&window.composition, self.surfaces.get(handle))
+            else {
+                continue;
+            };
+            window.native_layers.refresh_screen(&window.handle);
+            // Before its first frame a new surface would show empty.
+            if window.shown.is_some() {
+                window.native_layers.refresh_overlays(
+                    composition,
+                    crate::composition::Gpu {
+                        instance: &self.render_cx.instance,
+                        device: &self.render_cx.devices[surface.dev_id],
+                    },
+                    window.handle.scale_factor(),
+                );
+                composition.commit();
+            }
         }
         if !self.async_presentation {
             return;
@@ -1646,6 +1773,8 @@ impl MasonryState {
             window.handle.request_redraw();
         }
         self.report_closed_layers(app_driver);
+        #[cfg(target_os = "windows")]
+        self.report_lost_layers(app_driver);
     }
 
     fn handle_id(&self, window_id: WindowId) -> HandleId {
@@ -1697,6 +1826,75 @@ impl MasonryState {
         let surface = self.surfaces.get_mut(&handle_id).unwrap();
         surface.requested_mode = Some(present_mode);
         self.windows[&handle_id].handle.request_redraw();
+    }
+}
+
+/// Ferment patch: a surface in the window's DirectComposition tree, with room
+/// for native layers. `None` when nobody asked for layers or this computer
+/// cannot give them; the window then draws as it would without them.
+#[cfg(target_os = "windows")]
+fn create_composed_surface(
+    render_cx: &mut RenderContext,
+    window: &mut Window,
+    size: PhysicalSize<u32>,
+    mode: wgpu::PresentMode,
+) -> Option<RenderSurface<'static>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // A window that has a tree keeps it: Windows takes no swap chain of the
+    // window itself beside one.
+    if !window.composed || (window.composition.is_none() && !crate::external_layers::enabled()) {
+        return None;
+    }
+    let mut create = || -> Result<_, Box<dyn std::error::Error>> {
+        let composition = match &window.composition {
+            Some(composition) => composition,
+            None => {
+                let RawWindowHandle::Win32(handle) = window.handle.window_handle()?.as_raw() else {
+                    return Err("not a Win32 window".into());
+                };
+                window
+                    .composition
+                    .insert(crate::composition::Composition::new(
+                        handle.hwnd.get(),
+                        Arc::downgrade(&window.handle),
+                    )?)
+            }
+        };
+        #[allow(unsafe_code, reason = "a surface on this window's own visual")]
+        // SAFETY: the visual is live, and the surface keeps it.
+        let surface = unsafe {
+            render_cx
+                .instance
+                .create_surface_unsafe(composition.window_target())
+        }?;
+        Ok(pollster::block_on(render_cx.create_render_surface(
+            surface,
+            size.width,
+            size.height,
+            mode,
+        ))?)
+    };
+    match create() {
+        Ok(surface) => Some(surface),
+        Err(error) => {
+            tracing::warn!(%error, "no native layers in this window; it shows pictures itself");
+            window.composition = None;
+            crate::external_layers::give_up();
+            None
+        }
+    }
+}
+
+/// Paint the widgets that left their place to a native layer.
+#[cfg(target_os = "windows")]
+fn repaint_layers(window: &mut Window) {
+    for widget in window.native_layers.widgets() {
+        if window.render_root.has_widget(widget) {
+            window
+                .render_root
+                .edit_widget(widget, |mut widget| widget.ctx.request_render());
+        }
     }
 }
 

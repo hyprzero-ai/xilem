@@ -49,10 +49,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CABase", "CAAnimation", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CAMetalLayer", "CAShapeLayer", "CATransaction"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# The window waits for its DX12 frame slot on a thread of its own.
+# The window waits for its DX12 frame slot on a thread of its own, and its
+# native layers are visuals of one DirectComposition tree.
 # The versions wgpu-hal 30 itself uses.
 wgpu = { workspace = true, features = ["dx12"] }
-windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Foundation", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition", "Win32_Security", "Win32_System_Threading"] }
+windows-numerics = { version = "0.3.1", default-features = false }
 
 [dev-dependencies]
 # We don't use the "workspace" dependency here, because this makes a loop in publishing.

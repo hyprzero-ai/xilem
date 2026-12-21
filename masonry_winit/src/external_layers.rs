@@ -23,6 +23,101 @@ use masonry_core::kurbo::{Affine, Rect};
 use masonry_core::peniko::{BlendMode, Color, Compose, Fill, Mix};
 use masonry_imaging::Layer as ImagingLayer;
 
+/// Windows: the application asked for native layers, and no window failed to
+/// give them.
+#[cfg(target_os = "windows")]
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Realize `External` placeholders as native layers, from the first window on;
+/// whether this platform can. On Windows every window then draws with DX12
+/// into a DirectComposition tree; without this call it draws as before. Where
+/// that fails, [`enabled`] turns false and windows draw as before.
+pub fn enable() -> bool {
+    #[cfg(target_os = "windows")]
+    ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    enabled()
+}
+
+/// Whether placeholders become native layers. Where they do not, a widget must
+/// not paint as `External`.
+pub fn enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    return ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "windows"))]
+    return cfg!(target_os = "macos");
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn give_up() {
+    ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The scale and offset of a picture of `picture` pixels that fill a layer of
+/// `size` pixels with its part `contents` (`[x, y, width, height]` in unit
+/// coordinates). Core Animation does this by itself.
+pub fn picture_transform(size: [f64; 2], contents: [f64; 4], picture: [u32; 2]) -> Affine {
+    let [x, y, width, height] = contents;
+    let [w, h] = picture.map(|side| f64::from(side.max(1)));
+    let scale = [
+        size[0] / (w * width.max(1e-6)),
+        size[1] / (h * height.max(1e-6)),
+    ];
+    Affine::new([
+        scale[0],
+        0.,
+        0.,
+        scale[1],
+        -x * w * scale[0],
+        -y * h * scale[1],
+    ])
+}
+
+/// What `occluders` leave of `bounds`, as rectangles from top to bottom: bands
+/// between the occluders' edges, with equal neighbours joined. DirectComposition
+/// clips a visual to one rectangle, so an overlay shows in each of these.
+pub fn uncovered(bounds: Rect, occluders: &[Rect]) -> Vec<Rect> {
+    let covered: Vec<Rect> = occluders
+        .iter()
+        .map(|occluder| occluder.intersect(bounds))
+        .filter(|rect| rect.area() > 0.)
+        .collect();
+    let mut edges: Vec<f64> = covered
+        .iter()
+        .flat_map(|rect| [rect.y0, rect.y1])
+        .chain([bounds.y0, bounds.y1])
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+    let mut free: Vec<Rect> = Vec::new();
+    for band in edges.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        let mut cuts: Vec<Rect> = covered
+            .iter()
+            .filter(|rect| rect.y0 <= top && rect.y1 >= bottom)
+            .copied()
+            .collect();
+        cuts.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let mut left = bounds.x0;
+        for (start, end) in cuts
+            .iter()
+            .map(|cut| (cut.x0, cut.x1))
+            .chain([(bounds.x1, bounds.x1)])
+        {
+            if start > left {
+                let above = free
+                    .iter_mut()
+                    .find(|rect| (rect.x0, rect.x1, rect.y1) == (left, start, top));
+                match above {
+                    Some(rect) => rect.y1 = bottom,
+                    None => free.push(Rect::new(left, top, start, bottom)),
+                }
+            }
+            left = left.max(end);
+        }
+    }
+    free
+}
+
 /// A placeholder of the frame: which widget, and where in window coordinates
 /// (logical pixels) its native layer goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,6 +255,41 @@ pub struct ExternalLayer {
     pub layer: NativeLayer,
     /// The EDR headroom of the window's screen, kept current by the host.
     pub headroom: ScreenHeadroom,
+    /// How often the window's screen shows a new frame, kept current by the
+    /// host.
+    #[cfg(target_os = "windows")]
+    pub refresh_rate: ScreenRefreshRate,
+}
+
+/// The refresh rate of the screen a window is on, as the host last read it. A
+/// renderer presenting into the window's native layers from another thread
+/// reads it here.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug, Default)]
+pub struct ScreenRefreshRate(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+#[cfg(target_os = "windows")]
+impl ScreenRefreshRate {
+    /// Frames per second; `None` until the host has read a screen.
+    pub fn get(&self) -> Option<f64> {
+        let millihertz = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (millihertz != 0).then(|| f64::from(millihertz) / 1_000.)
+    }
+
+    pub(crate) fn set(&self, millihertz: Option<u32>) {
+        self.0.store(
+            millihertz.unwrap_or_default(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// The same window's refresh rate.
+#[cfg(target_os = "windows")]
+impl PartialEq for ScreenRefreshRate {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The EDR headroom of the screen a window is on, in multiples of SDR white,
@@ -203,13 +333,77 @@ impl std::fmt::Debug for ScreenHeadroom {
 }
 
 /// A platform layer: on macOS a `CAMetalLayer` under the window (for wgpu's
-/// `SurfaceTargetUnsafe::CoreAnimationLayer`) or a plain `CALayer` over it.
-/// Hosts on other platforms do not realize placeholders yet and never report
-/// one.
+/// `SurfaceTargetUnsafe::CoreAnimationLayer`) or a plain `CALayer` over it; on
+/// Windows a DirectComposition visual under the window's, with a composition
+/// surface handle to present to (for `SurfaceTargetUnsafe::SurfaceHandle`), or
+/// visuals over it. Hosts on other platforms do not realize placeholders yet
+/// and never report one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeLayer {
     #[cfg(target_os = "macos")]
     layer: objc2::rc::Retained<objc2_quartz_core::CALayer>,
+    /// `None` for an overlay, which the host draws itself.
+    #[cfg(target_os = "windows")]
+    picture: Option<std::sync::Arc<crate::composition::Picture>>,
+}
+
+#[cfg(target_os = "windows")]
+impl NativeLayer {
+    /// The pixel size a picture's layer is laid out for. A renderer gives its
+    /// swap chain the scale from its frames to this size
+    /// (`IDXGISwapChain2::SetMatrixTransform`), which Windows applies together
+    /// with the next frame.
+    pub const PICTURE_SIZE: [u32; 2] = [1024, 1024];
+
+    pub(crate) fn picture(picture: crate::composition::Picture) -> Self {
+        Self {
+            picture: Some(std::sync::Arc::new(picture)),
+        }
+    }
+
+    pub(crate) fn overlay() -> Self {
+        Self { picture: None }
+    }
+
+    pub(crate) fn as_picture(&self) -> Option<&crate::composition::Picture> {
+        self.picture.as_deref()
+    }
+
+    /// The layer's composition surface handle; null when
+    /// [`ExternalLayer::above`]. The handle stays open while a clone of this
+    /// value is held, even after the host removes the layer from the window.
+    pub fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.as_picture()
+            .map_or(std::ptr::null_mut(), crate::composition::Picture::surface)
+    }
+
+    /// Show only `[x, y, width, height]` of the layer's content, as on macOS.
+    pub fn set_contents_rect(&self, contents: [f64; 4]) {
+        if let Some(picture) = self.as_picture() {
+            picture.set_contents(contents);
+        }
+    }
+
+    /// Lay the layer out for frames of this pixel size in place of
+    /// [`PICTURE_SIZE`](Self::PICTURE_SIZE), for a renderer whose swap chain
+    /// takes no scale. It can reach the screen a refresh before or after the
+    /// frame. Any thread.
+    pub fn set_picture_size(&self, width: u32, height: u32) {
+        if let Some(picture) = self.as_picture() {
+            picture.set_picture_size(width, height);
+        }
+    }
+
+    /// Nothing can be presented into this layer: the app draws its pictures in
+    /// its windows from now on, see [`AppDriver::on_native_layers_lost`]. Any
+    /// thread.
+    ///
+    /// [`AppDriver::on_native_layers_lost`]: crate::app::AppDriver::on_native_layers_lost
+    pub fn refuse(&self) {
+        if let Some(picture) = self.as_picture() {
+            picture.refuse();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -236,9 +430,9 @@ impl NativeLayer {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl NativeLayer {
-    /// Platform layers exist only on macOS so far.
+    /// Platform layers exist only on macOS and Windows so far.
     pub fn set_contents_rect(&self, _: [f64; 4]) {}
 }
 

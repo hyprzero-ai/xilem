@@ -86,6 +86,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod app_driver;
+#[cfg(target_os = "windows")]
+mod composition;
 mod convert_winit_event;
 mod event_loop_runner;
 pub mod external_layers;

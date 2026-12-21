@@ -181,6 +181,12 @@ pub trait AppDriver {
     ) {
     }
 
+    /// Ferment patch: no window gets native layers any more (Windows without
+    /// DX12 or DirectComposition, or a layer that takes no pictures). From now
+    /// on no widget may paint as `External`; the host repaints those that did.
+    /// Can be called more than once.
+    fn on_native_layers_lost(&mut self) {}
+
     /// Ferment patch: the content of an `External` widget whose native layer
     /// goes *over* the window's own layer — no hole is cut; the host shows
     /// what the source describes there and masks it under menus and tooltips.

@@ -204,9 +204,18 @@ impl RenderContext {
         // TODO: check if the window is transparent then set alpha_mode accordingly
         // also, Opaque mode may help in saving power.
         // blocked on winit not exposing a way to check for transparency
-        let (alpha_mode, blitter) = if capabilities
-            .alpha_modes
-            .contains(&CompositeAlphaMode::PostMultiplied)
+        // Ferment patch: a swap chain for a DirectComposition visual lists every
+        // mode but is only created as premultiplied (or opaque). One for a
+        // window lists only opaque, so this is the window's layer tree.
+        let composed = cfg!(windows)
+            && device_handle.adapter.get_info().backend == wgpu::Backend::Dx12
+            && capabilities
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PreMultiplied);
+        let (alpha_mode, blitter) = if !composed
+            && capabilities
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PostMultiplied)
         {
             (
                 CompositeAlphaMode::PostMultiplied,

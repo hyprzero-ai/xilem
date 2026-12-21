@@ -2748,6 +2748,7 @@ dependencies = [
  "ui-events-winit",
  "wgpu",
  "windows",
+ "windows-numerics",
  "winit",
 ]
 
