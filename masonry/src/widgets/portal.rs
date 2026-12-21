@@ -60,6 +60,7 @@ pub struct Portal<W: Widget + ?Sized> {
     // on re-layouts
     // TODO - rename
     viewport_pos: Point,
+    restore_viewport: Option<Point>,
     // TODO - test how it looks like
     constrain_horizontal: bool,
     constrain_vertical: bool,
@@ -81,6 +82,7 @@ impl<W: Widget + ?Sized> Portal<W> {
             child: child.to_pod(),
             content_size: Size::ZERO,
             viewport_pos: Point::ORIGIN,
+            restore_viewport: None,
             constrain_horizontal: false,
             constrain_vertical: false,
             must_fill: false,
@@ -116,6 +118,15 @@ impl<W: Widget + ?Sized> Portal<W> {
     /// Ordinary portals keep their original no-action behavior by default.
     pub fn observe_viewport_changes(mut self) -> Self {
         self.observe_viewport = true;
+        self
+    }
+
+    /// Restores a position once the first content layout is known. The normal
+    /// Portal bounds and scrolling behavior apply; non-finite positions are ignored.
+    pub fn initial_viewport_pos(mut self, position: Point) -> Self {
+        if position.x.is_finite() && position.y.is_finite() {
+            self.restore_viewport = Some(position);
+        }
         self
     }
 
@@ -406,6 +417,15 @@ impl<W: Widget + FromDynWidget + ?Sized> Portal<W> {
             position: this.widget.viewport_pos,
             size: this.ctx.content_box().size(),
         });
+    }
+
+    /// Restore after the next layout, so new content is not clamped against the
+    /// previous content's dimensions. This is a one-shot request, not scroll state.
+    pub fn restore_viewport_pos(this: &mut WidgetMut<'_, Self>, position: Point) {
+        if position.x.is_finite() && position.y.is_finite() {
+            this.widget.restore_viewport = Some(position);
+            this.ctx.request_layout();
+        }
     }
 
     /// Translates the scrolling "position" of the container.
@@ -802,7 +822,8 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
 
         // TODO - document better
         // Recompute the portal offset for the new layout
-        self.set_viewport_pos_raw(size, content_size, self.viewport_pos);
+        let restore = self.restore_viewport.take();
+        self.set_viewport_pos_raw(size, content_size, restore.unwrap_or(self.viewport_pos));
         // TODO - recompute portal progress
 
         ctx.set_clip_path(size.to_rect());
@@ -822,6 +843,9 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
             let (scrollbar, mut sb_ctx) = ctx.get_raw_mut(&mut self.scrollbar_horizontal);
             scrollbar.portal_size = size.width;
             scrollbar.content_size = content_size.width;
+            if restore.is_some() {
+                scrollbar.cursor_progress = self.viewport_pos.x / (content_size.width - size.width);
+            }
             sb_ctx.request_render();
             drop(sb_ctx);
 
@@ -845,6 +869,10 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
             let (scrollbar, mut sb_ctx) = ctx.get_raw_mut(&mut self.scrollbar_vertical);
             scrollbar.portal_size = size.height;
             scrollbar.content_size = content_size.height;
+            if restore.is_some() {
+                scrollbar.cursor_progress =
+                    self.viewport_pos.y / (content_size.height - size.height);
+            }
             sb_ctx.request_render();
             drop(sb_ctx);
 
