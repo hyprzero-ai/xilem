@@ -92,7 +92,8 @@ impl ScrollBar {
         };
         let size_ratio = size_ratio.clamp(0.0, 1.0);
 
-        let cursor_length = (size_ratio * layout_size.get_coord(self.axis)).max(min_length);
+        let length = layout_size.get_coord(self.axis).max(0.);
+        let cursor_length = (size_ratio * length).max(min_length).min(length);
         let empty_space_length = layout_size.get_coord(self.axis) - cursor_length;
 
         (cursor_length, empty_space_length)
@@ -119,6 +120,10 @@ impl ScrollBar {
     ) -> f64 {
         // TODO - handle invalid sizes
         let (cursor_length, empty_space_length) = self.lengths(layout_size, min_length);
+
+        if empty_space_length <= 0. {
+            return 0.;
+        }
 
         let new_cursor_pos_major = mouse_pos.get_coord(self.axis) - anchor * cursor_length;
         let new_cursor_progress = new_cursor_pos_major / empty_space_length;
@@ -196,7 +201,11 @@ impl Widget for ScrollBar {
                 if cursor_rect.contains(mouse_pos) {
                     let (c0, c1) = cursor_rect.get_coords(self.axis);
                     let mouse_major = mouse_pos.get_coord(self.axis);
-                    self.grab_anchor = Some((mouse_major - c0) / (c1 - c0));
+                    self.grab_anchor = Some(if c1 > c0 {
+                        (mouse_major - c0) / (c1 - c0)
+                    } else {
+                        0.
+                    });
                 } else {
                     let progress =
                         self.progress_from_mouse_pos(size, cursor_min_length, 0.5, mouse_pos);
