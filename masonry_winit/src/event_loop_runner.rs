@@ -165,17 +165,24 @@ impl FramePace {
             self.period = Some(period);
             self.next = None;
         }
-        if self.next.is_some_and(|next| now < next) {
-            return false;
-        }
-        let remaining = self.next.map_or(period, |next| {
-            // Skip missed display slots, without a catch-up burst or drift.
-            Duration::from_nanos(
-                (period.as_nanos() - now.duration_since(next).as_nanos() % period.as_nanos())
-                    as u64,
-            )
+        self.next = Some(match self.next {
+            None => now + period,
+            Some(next) if now < next => {
+                // A drawable and the host sleep come from independent clocks.
+                // Count an early wake in its own slot without moving the phase.
+                let tolerance = (period / 8).min(Duration::from_millis(1));
+                if next.duration_since(now) > tolerance {
+                    return false;
+                }
+                next + period
+            }
+            Some(next) => {
+                // Skip missed display slots, without a catch-up burst or drift.
+                let until =
+                    period.as_nanos() - now.duration_since(next).as_nanos() % period.as_nanos();
+                now + Duration::from_nanos(until as u64)
+            }
         });
-        self.next = Some(now + remaining);
         true
     }
 }
@@ -765,6 +772,27 @@ impl MasonryState {
             return;
         }
 
+        #[cfg(target_os = "macos")]
+        let acquiring = if let Some(drawables) = self
+            .surfaces
+            .get_mut(&handle_id)
+            .and_then(|surface| surface.drawables.as_mut())
+            .filter(|drawables| drawables.pending)
+        {
+            // A window must have a drawable before consuming a display slot.
+            // Keep it until the GPU queue and frame clock both admit the frame.
+            if !drawables.available() {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let acquiring = false;
+        let software_paced =
+            cfg!(target_os = "macos") && self.async_presentation && self.frame_pacing;
+
         if self.async_presentation {
             if let Some(device) = window.gpu_frames.device {
                 // Poll only completed work. Waiting for a frame here serializes
@@ -783,6 +811,11 @@ impl MasonryState {
                 return;
             }
             if self.frame_pacing
+                && (if software_paced {
+                    acquiring || window.shown.is_none()
+                } else {
+                    !acquiring
+                })
                 && !window.frame_pace.admit(
                     PollInstant::now(),
                     window
@@ -796,8 +829,37 @@ impl MasonryState {
             }
         }
 
+        let mut drawable = None;
+        #[cfg(target_os = "macos")]
+        if let Some(surface) = self.surfaces.get_mut(&handle_id)
+            && let Some(drawables) = surface.drawables.as_mut().filter(|d| d.pending)
+        {
+            let result = drawables.take();
+            let changing = surface.config.width != size.width
+                || surface.config.height != size.height
+                || surface.requested_mode.is_some()
+                || surface.resizing != crate::vello_util::window_is_in_live_resize(&window.handle);
+            if !changing {
+                match result {
+                    wgpu::CurrentSurfaceTexture::Success(texture)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => drawable = Some(texture),
+                    wgpu::CurrentSurfaceTexture::Occluded => return,
+                    wgpu::CurrentSurfaceTexture::Timeout => {
+                        window.handle.request_redraw();
+                        return;
+                    }
+                    // Retry acquisition on the ordinary native surface path, which
+                    // can recover an outdated swap chain and reports other errors.
+                    _ => window.shown = None,
+                }
+            }
+        }
+
         // Get the existing surface or create a new one
         let surface = if let Some(surface) = self.surfaces.get_mut(&handle_id) {
+            if let Some(mode) = surface.requested_mode.take() {
+                self.render_cx.set_present_mode(surface, mode);
+            }
             // The window might have been resized, make sure the surface dimensions match.
             if surface.config.width != size.width || surface.config.height != size.height {
                 let _span = tracing::info_span!("Resizing surface").entered();
@@ -809,7 +871,12 @@ impl MasonryState {
             // A new surface shows nothing yet.
             window.shown = None;
             let devices_before = self.render_cx.devices.len();
-            let surface = create_surface(&mut self.render_cx, window.handle.clone(), size);
+            let mode = if software_paced {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                wgpu::PresentMode::AutoVsync
+            };
+            let surface = create_surface(&mut self.render_cx, window.handle.clone(), size, mode);
             let dev_id = surface.dev_id;
             self.surfaces.insert(handle_id, surface);
             let surface = self.surfaces.get_mut(&handle_id).unwrap();
@@ -856,6 +923,23 @@ impl MasonryState {
         #[cfg(target_os = "macos")]
         self.render_cx.sync_live_resize(surface, &window.handle);
 
+        #[cfg(target_os = "macos")]
+        if self.async_presentation
+            && window.shown.is_some()
+            && !surface.resizing
+            && drawable.is_none()
+        {
+            if surface.drawables.is_none() {
+                surface.drawables = crate::vello_util::Drawables::new(
+                    surface.surface.clone(),
+                    Arc::downgrade(&window.handle),
+                )
+                .ok();
+            }
+            if surface.drawables.as_mut().is_some_and(|d| d.begin()) {
+                return;
+            }
+        }
         let (visual_layers, tree_update) = window.render_root.redraw();
         // Ferment patch: `External` placeholders become transparent holes in
         // painter order; their native layers sit under the window's layer.
@@ -926,8 +1010,19 @@ impl MasonryState {
             &mut self.renderer,
             app_driver,
             self.async_presentation,
+            drawable.take(),
         );
         window.shown = shown.then_some(base_color);
+        #[cfg(target_os = "macos")]
+        if shown
+            && animation_continues
+            && !surface.resizing
+            && let Some(drawables) = surface.drawables.as_mut()
+        {
+            // Request the next VSync drawable while this frame is in flight.
+            // Waiting until the next software deadline can miss a display slot.
+            drawables.begin();
+        }
         #[cfg(feature = "tracy")]
         drop(self.frame.take());
         if let Some(tree_update) = tree_update {
@@ -937,6 +1032,10 @@ impl MasonryState {
     }
 
     // --- MARK: RENDER
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Uses one prepared frame and its drawable"
+    )]
     fn render(
         surface: &mut RenderSurface<'_>,
         window: &mut Window,
@@ -945,15 +1044,16 @@ impl MasonryState {
         renderer: &mut ImagingRenderer,
         app_driver: &mut dyn AppDriver,
         async_presentation: bool,
+        drawable: Option<wgpu::SurfaceTexture>,
     ) -> bool {
         let dev_id = surface.dev_id;
         window.gpu_frames.device = Some(dev_id);
         let device = &render_cx.devices[dev_id].device;
         let queue = &render_cx.devices[dev_id].queue;
-        let acquired = {
+        let acquired = drawable.or_else(|| {
             let _span = tracing::info_span!("Acquiring surface texture").entered();
             Self::acquire_surface_texture(surface, window, render_cx)
-        };
+        });
         let Some(surface_texture) = acquired else {
             return false;
         };
@@ -1533,7 +1633,8 @@ impl MasonryState {
     pub fn set_present_mode(&mut self, window_id: WindowId, present_mode: wgpu::PresentMode) {
         let handle_id = self.handle_id(window_id);
         let surface = self.surfaces.get_mut(&handle_id).unwrap();
-        self.render_cx.set_present_mode(surface, present_mode);
+        surface.requested_mode = Some(present_mode);
+        self.windows[&handle_id].handle.request_redraw();
     }
 }
 
@@ -1541,18 +1642,13 @@ fn create_surface(
     render_cx: &mut RenderContext,
     handle: Arc<WindowHandle>,
     size: PhysicalSize<u32>,
+    mode: wgpu::PresentMode,
 ) -> RenderSurface<'static> {
     assert!(
         size.width != 0 && size.height != 0,
         "cannot create a surface with a width or height of zero"
     );
-    pollster::block_on(render_cx.create_surface(
-        handle,
-        size.width,
-        size.height,
-        wgpu::PresentMode::AutoVsync,
-    ))
-    .unwrap()
+    pollster::block_on(render_cx.create_surface(handle, size.width, size.height, mode)).unwrap()
 }
 
 #[cfg(test)]
@@ -1565,7 +1661,7 @@ mod presentation_tests {
         let start = PollInstant::now();
         let period = Duration::from_secs_f64(1. / 120.);
         assert!(pace.admit(start, Some(120_000)));
-        for micros in 1..8000 {
+        for micros in 1..7300 {
             assert!(!pace.admit(start + Duration::from_micros(micros), Some(120_000)));
         }
         for frame in 1..=120 {
@@ -1580,6 +1676,19 @@ mod presentation_tests {
         assert!(pace.next.unwrap() > resumed);
         assert!(pace.next.unwrap() <= resumed + period);
         assert!(!pace.admit(resumed, Some(120_000)));
+    }
+
+    #[test]
+    fn a_drawable_just_before_its_slot_preserves_the_display_phase() {
+        let mut pace = FramePace::default();
+        let start = PollInstant::now();
+        let rate = Some(120_000);
+        let period = Duration::from_secs_f64(1. / 120.);
+        assert!(pace.admit(start, rate));
+        let early = start + period - Duration::from_micros(250);
+        assert!(pace.admit(early, rate));
+        assert_eq!(pace.next, Some(start + period * 2));
+        assert!(!pace.admit(start + period, rate));
     }
 
     #[test]

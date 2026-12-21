@@ -239,7 +239,10 @@ impl RenderContext {
         let (target_texture, target_view) = create_targets(width, height, &device_handle.device);
 
         let surface = RenderSurface {
-            surface,
+            surface: std::sync::Arc::new(surface),
+            #[cfg(target_os = "macos")]
+            drawables: None,
+            requested_mode: None,
             config,
             dev_id,
             format,
@@ -315,6 +318,11 @@ impl RenderContext {
     fn configure_surface(&self, surface: &RenderSurface<'_>) {
         let device = &self.devices[surface.dev_id].device;
         surface.surface.configure(device, &surface.config);
+        #[cfg(target_os = "macos")]
+        if let Some(layer) = Self::window_layer(surface) {
+            // The worker can only retire its surface after nextDrawable returns.
+            layer.setAllowsNextDrawableTimeout(true);
+        }
     }
 
     /// Finds or creates a compatible device handle id.
@@ -432,7 +440,7 @@ fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, Texture
     unsafe_code,
     reason = "Read the live resize state of winit's borrowed AppKit view"
 )]
-fn window_is_in_live_resize(window: &winit::window::Window) -> bool {
+pub(crate) fn window_is_in_live_resize(window: &winit::window::Window) -> bool {
     use objc2::{
         MainThreadMarker, msg_send,
         runtime::{AnyObject, Bool},
@@ -457,7 +465,10 @@ fn window_is_in_live_resize(window: &winit::window::Window) -> bool {
 
 /// Combination of surface and its configuration.
 pub(crate) struct RenderSurface<'s> {
-    pub surface: Surface<'s>,
+    pub surface: std::sync::Arc<Surface<'s>>,
+    #[cfg(target_os = "macos")]
+    pub drawables: Option<Drawables>,
+    pub requested_mode: Option<PresentMode>,
     pub config: SurfaceConfiguration,
     pub dev_id: usize,
     pub format: TextureFormat,
@@ -465,6 +476,69 @@ pub(crate) struct RenderSurface<'s> {
     pub target_view: TextureView,
     pub blitter: TextureBlitter,
     pub resizing: bool,
+}
+
+// Metal may wait for the compositor to free a drawable even with zero GPU
+// submissions in flight. Keep a single acquisition per visible surface off
+// the event thread. A resize drains it before reconfiguring the swap chain.
+#[cfg(target_os = "macos")]
+pub(crate) struct Drawables {
+    request: std::sync::mpsc::Sender<()>,
+    result: std::sync::mpsc::Receiver<wgpu::CurrentSurfaceTexture>,
+    pub pending: bool,
+    ready: Option<wgpu::CurrentSurfaceTexture>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drawables {
+    pub fn new(
+        surface: std::sync::Arc<Surface<'static>>,
+        window: std::sync::Weak<winit::window::Window>,
+    ) -> std::io::Result<Self> {
+        let (request, work) = std::sync::mpsc::channel();
+        let (reply, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("hypr-drawable".into())
+            .spawn(move || {
+                while work.recv().is_ok() {
+                    if reply.send(surface.get_current_texture()).is_err() {
+                        break;
+                    }
+                    if let Some(window) = window.upgrade() {
+                        window.request_redraw();
+                    }
+                }
+            })?;
+        Ok(Self {
+            request,
+            result,
+            pending: false,
+            ready: None,
+        })
+    }
+
+    pub fn begin(&mut self) -> bool {
+        debug_assert!(!self.pending);
+        self.pending = self.request.send(()).is_ok();
+        self.pending
+    }
+
+    pub fn available(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        if self.ready.is_none() {
+            self.ready = match self.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(wgpu::CurrentSurfaceTexture::Lost),
+            };
+        }
+        self.ready.is_some()
+    }
+
+    pub fn take(&mut self) -> wgpu::CurrentSurfaceTexture {
+        self.pending = false;
+        self.ready.take().expect("drawable acquisition completed")
+    }
 }
 
 impl std::fmt::Debug for RenderSurface<'_> {
