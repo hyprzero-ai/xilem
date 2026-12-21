@@ -48,6 +48,12 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSValue"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CABase", "CAAnimation", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CAMetalLayer", "CAShapeLayer", "CATransaction"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# The window waits for its DX12 frame slot on a thread of its own.
+# The versions wgpu-hal 30 itself uses.
+wgpu = { workspace = true, features = ["dx12"] }
+windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # We don't use the "workspace" dependency here, because this makes a loop in publishing.
 # This does mean that this dev-dependency edge won't be recorded in the uploaded Cargo.toml,

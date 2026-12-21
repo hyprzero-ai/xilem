@@ -47,6 +47,10 @@ pub(crate) struct RenderContext {
     /// Other parts of the library store indices into this vec (e.g. `RenderSurface::dev_id`) and
     /// assume they remain valid.
     pub devices: Vec<DeviceHandle>,
+    /// Ferment patch: on DX12 the swap chain's frame slots are waited for by
+    /// [`FrameSlots`], not inside `get_current_texture`.
+    #[cfg(target_os = "windows")]
+    pub own_slot_wait: bool,
     requested_features: wgpu::Features,
     requested_limits: WgpuLimits,
 }
@@ -72,7 +76,7 @@ pub fn choose_card(vendor: u32, device: u32, name: &str) -> bool {
 
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
-    pub(crate) fn new(display: OwnedDisplayHandle) -> Self {
+    pub(crate) fn new(display: OwnedDisplayHandle, async_presentation: bool) -> Self {
         // Windows presents with Vulkan or DX12. An OpenGL backend that only
         // lists adapters still makes a context, which loads the display
         // driver's OpenGL library; that library can crash while the process
@@ -83,7 +87,25 @@ impl RenderContext {
             wgpu::Backends::all()
         });
         let flags = wgpu::InstanceFlags::from_build_config().with_env();
-        let backend_options = wgpu::BackendOptions::from_env_or_default();
+        #[cfg_attr(
+            not(target_os = "windows"),
+            expect(unused_mut, reason = "set on Windows")
+        )]
+        let mut backend_options = wgpu::BackendOptions::from_env_or_default();
+        // Ferment patch: DX12 would wait up to a second for a free frame slot
+        // in `get_current_texture`, on the UI thread. `FrameSlots` waits for it.
+        // A host that presents synchronously keeps wgpu's own wait.
+        #[cfg(target_os = "windows")]
+        let own_slot_wait = {
+            use wgpu::Dx12UseFrameLatencyWaitableObject as Waitable;
+            let option = &mut backend_options.dx12.latency_waitable_object;
+            if async_presentation && Waitable::from_env().is_none() {
+                *option = Waitable::DontWait;
+            }
+            matches!(option, Waitable::DontWait)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let _ = async_presentation;
         let instance = Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags,
@@ -95,6 +117,8 @@ impl RenderContext {
         Self {
             instance,
             devices: Vec::new(),
+            #[cfg(target_os = "windows")]
+            own_slot_wait,
             requested_features: wgpu::Features::empty(),
             requested_limits: WgpuLimits::Default,
         }
@@ -242,6 +266,8 @@ impl RenderContext {
             surface: std::sync::Arc::new(surface),
             #[cfg(target_os = "macos")]
             drawables: None,
+            #[cfg(target_os = "windows")]
+            slots: None,
             requested_mode: None,
             config,
             dev_id,
@@ -468,6 +494,8 @@ pub(crate) struct RenderSurface<'s> {
     pub surface: std::sync::Arc<Surface<'s>>,
     #[cfg(target_os = "macos")]
     pub drawables: Option<Drawables>,
+    #[cfg(target_os = "windows")]
+    pub slots: Option<FrameSlots>,
     pub requested_mode: Option<PresentMode>,
     pub config: SurfaceConfiguration,
     pub dev_id: usize,
@@ -541,6 +569,131 @@ impl Drawables {
     }
 }
 
+/// Ferment patch: the DX12 counterpart of `Drawables`. A DX12 swap chain takes
+/// a new frame only when it has a free slot, and that wait lasts up to a
+/// refresh of the display (longer when the display stops). One wait per
+/// visible surface runs off the event thread. It holds no texture, so a resize
+/// loses nothing: a slot that came free stays free for the resized frame. The
+/// wait must still end before the swap chain is configured again.
+#[cfg(target_os = "windows")]
+pub(crate) struct FrameSlots {
+    request: std::sync::mpsc::Sender<SlotHandle>,
+    result: std::sync::mpsc::Receiver<bool>,
+    pub pending: bool,
+    /// A slot is free and no frame has used it yet.
+    pub free: bool,
+    /// The frame that asked already has its display slot (see `FramePace`).
+    pub paced: bool,
+}
+
+/// This thread's own copy of a swap chain's waitable object: the swap chain may
+/// go away during the wait.
+#[cfg(target_os = "windows")]
+pub(crate) struct SlotHandle(std::os::windows::io::OwnedHandle);
+
+#[cfg(target_os = "windows")]
+impl SlotHandle {
+    /// `None` when the surface is not on DX12 or its swap chain has no
+    /// waitable object.
+    fn of(surface: &Surface<'_>) -> Option<Self> {
+        use std::os::windows::io::BorrowedHandle;
+        #[allow(
+            unsafe_code,
+            reason = "only reads the waitable object of a DX12 swap chain"
+        )]
+        // SAFETY: `as_hal` hands out the surface only when its backend is DX12.
+        // The handle is valid while the swap chain is, which the guard keeps,
+        // and it is duplicated before the guard goes.
+        unsafe {
+            let hal = surface.as_hal::<::wgpu::hal::api::Dx12>()?;
+            let handle = BorrowedHandle::borrow_raw(hal.waitable_handle()?.0);
+            handle.try_clone_to_owned().ok().map(Self)
+        }
+    }
+
+    /// Wait for a free slot and take it.
+    fn wait(&self, timeout_ms: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        #[allow(unsafe_code, reason = "waiting on a handle this value owns")]
+        // SAFETY: the handle is owned and open.
+        let status = unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), timeout_ms) };
+        status == WAIT_OBJECT_0
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl FrameSlots {
+    /// As long as one wait lasts. The host then asks again while the window
+    /// still has something to show.
+    const TIMEOUT_MS: u32 = 1_000;
+
+    /// `None` when the surface has no slots to wait for.
+    pub fn new(
+        surface: &Surface<'_>,
+        window: std::sync::Weak<winit::window::Window>,
+    ) -> Option<Self> {
+        SlotHandle::of(surface)?;
+        let (request, work) = std::sync::mpsc::channel::<SlotHandle>();
+        let (reply, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("hypr-frame-slot".into())
+            .spawn(move || {
+                while let Ok(handle) = work.recv() {
+                    if reply.send(handle.wait(Self::TIMEOUT_MS)).is_err() {
+                        break;
+                    }
+                    if let Some(window) = window.upgrade() {
+                        window.request_redraw();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            request,
+            result,
+            pending: false,
+            free: false,
+            paced: false,
+        })
+    }
+
+    /// Take a slot that is free now, without waiting.
+    pub fn take(&mut self, surface: &Surface<'_>) -> Option<SlotHandle> {
+        if self.free {
+            return None;
+        }
+        let handle = SlotHandle::of(surface)?;
+        self.free = handle.wait(0);
+        (!self.free).then_some(handle)
+    }
+
+    /// Ask for a slot; `false` when one is free now, or when waiting is not
+    /// possible and the frame must go ahead.
+    pub fn begin(&mut self, surface: &Surface<'_>) -> bool {
+        debug_assert!(!self.pending, "one wait at a time");
+        self.pending = self
+            .take(surface)
+            .is_some_and(|handle| self.request.send(handle).is_ok());
+        self.pending
+    }
+
+    /// Whether the wait that was asked for has ended.
+    pub fn ended(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        match self.result.try_recv() {
+            Ok(free) => {
+                self.pending = false;
+                self.free = free;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.pending = false,
+        }
+        !self.pending
+    }
+}
+
 impl std::fmt::Debug for RenderSurface<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderSurface")
@@ -568,5 +721,30 @@ mod tests {
         let requested_features = wgpu::Features::CLEAR_TEXTURE | options_features;
         let required_features = supported & requested_features;
         assert_eq!(required_features, wgpu::Features::CLEAR_TEXTURE);
+    }
+
+    /// A swap chain's waitable object counts free slots; a semaphore stands in
+    /// for it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[allow(unsafe_code, reason = "a semaphore stands in for a swap chain")]
+    fn a_frame_slot_is_taken_once_and_waited_for_off_the_caller() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
+
+        // SAFETY: a new semaphore with one free slot, owned here.
+        let semaphore =
+            unsafe { OwnedHandle::from_raw_handle(CreateSemaphoreW(None, 1, 2, None).unwrap().0) };
+        let handle = SlotHandle(semaphore.try_clone().unwrap());
+        assert!(handle.wait(0), "the free slot is taken");
+        assert!(!handle.wait(0), "and only once");
+        let waiting = std::thread::spawn(move || handle.wait(5_000));
+        // SAFETY: the semaphore is open.
+        unsafe { ReleaseSemaphore(HANDLE(semaphore.as_raw_handle()), 1, None) }.unwrap();
+        assert!(
+            waiting.join().unwrap(),
+            "a slot that comes free ends the wait"
+        );
     }
 }

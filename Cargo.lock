@@ -2747,6 +2747,7 @@ dependencies = [
  "tracing-tracy",
  "ui-events-winit",
  "wgpu",
+ "windows",
  "winit",
 ]
 

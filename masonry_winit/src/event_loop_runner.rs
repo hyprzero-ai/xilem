@@ -505,7 +505,9 @@ impl MasonryState {
             "selected Masonry Winit render backend"
         );
 
-        let render_cx = RenderContext::new(display);
+        // Same-binary rollback for native attribution.
+        let async_presentation = std::env::var("FERMENT_UI_ASYNC_PRESENT").as_deref() != Ok("0");
+        let render_cx = RenderContext::new(display, async_presentation);
 
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
 
@@ -523,8 +525,7 @@ impl MasonryState {
             is_suspended: true,
             render_cx,
             renderer: ImagingRenderer::new(),
-            // Same-binary rollback for native attribution.
-            async_presentation: std::env::var("FERMENT_UI_ASYNC_PRESENT").as_deref() != Ok("0"),
+            async_presentation,
             frame_pacing: std::env::var("FERMENT_UI_FRAME_PACING").as_deref() != Ok("0"),
             gpu_poll_deadline: None,
             event_loop_proxy,
@@ -796,7 +797,24 @@ impl MasonryState {
         } else {
             false
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let acquiring = if let Some(slots) = self
+            .surfaces
+            .get_mut(&handle_id)
+            .and_then(|surface| surface.slots.as_mut())
+            .filter(|slots| slots.pending || slots.paced)
+        {
+            // As on macOS: this frame took its display slot when it asked, and
+            // keeps it until the GPU queue admits the frame too.
+            if slots.pending && !slots.ended() {
+                return;
+            }
+            slots.paced = true;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let acquiring = false;
         let software_paced =
             cfg!(target_os = "macos") && self.async_presentation && self.frame_pacing;
@@ -835,6 +853,15 @@ impl MasonryState {
                 window.gpu_frames.deferred = true;
                 return;
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Some(slots) = self
+            .surfaces
+            .get_mut(&handle_id)
+            .and_then(|surface| surface.slots.as_mut())
+        {
+            slots.paced = false;
         }
 
         let mut drawable = None;
@@ -948,6 +975,25 @@ impl MasonryState {
                 return;
             }
         }
+        // On DX12 a free frame slot comes first, waited for on its own thread.
+        // Painting before that would leave the frame without a place to go.
+        #[cfg(target_os = "windows")]
+        if self.async_presentation && self.render_cx.own_slot_wait {
+            if surface.slots.is_none() {
+                surface.slots = crate::vello_util::FrameSlots::new(
+                    &surface.surface,
+                    Arc::downgrade(&window.handle),
+                );
+            }
+            if let Some(slots) = surface.slots.as_mut() {
+                if window.shown.is_none() {
+                    // A window's first frame goes out at once.
+                    slots.take(&surface.surface);
+                } else if slots.begin(&surface.surface) {
+                    return;
+                }
+            }
+        }
         let (visual_layers, tree_update) = window.render_root.redraw();
         // Ferment patch: `External` placeholders become transparent holes in
         // painter order; their native layers sit under the window's layer.
@@ -1021,6 +1067,14 @@ impl MasonryState {
             drawable.take(),
         );
         window.shown = shown.then_some(base_color);
+        #[cfg(target_os = "windows")]
+        if shown && let Some(slots) = surface.slots.as_mut() {
+            slots.free = false;
+            if animation_continues {
+                // Wait for the next slot while this frame is in flight.
+                slots.begin(&surface.surface);
+            }
+        }
         #[cfg(target_os = "macos")]
         if shown
             && animation_continues
