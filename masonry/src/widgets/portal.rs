@@ -8,7 +8,7 @@ use tracing::{Span, trace_span};
 
 use crate::core::{
     AccessCtx, AccessEvent, ChildrenIds, ComposeCtx, EventCtx, FromDynWidget, LayoutCtx,
-    MeasureCtx, NewWidget, NoAction, PaintCtx, PointerEvent, PointerScrollEvent, PropertiesMut,
+    MeasureCtx, NewWidget, PaintCtx, PointerEvent, PointerScrollEvent, PropertiesMut,
     PropertiesRef, Property, RegisterCtx, TextEvent, Update, UpdateCtx, UsesProperty, Widget,
     WidgetId, WidgetMut, WidgetPod,
 };
@@ -21,6 +21,16 @@ use crate::widgets::ScrollBar;
 
 // TODO: make this configurable or move to theme
 const SCROLLBAR_ANIM_OVER_MILLIS: f32 = 300.;
+
+/// Opt-in notification after the native viewport has been laid out/clamped.
+/// This is presentation geometry, not a request to mutate application data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortalViewportChanged {
+    /// Position in the child's border-box coordinate space.
+    pub position: Point,
+    /// Size of the visible content-box.
+    pub size: Size,
+}
 
 // TODO - refactor - see https://github.com/linebender/xilem/issues/366
 // TODO - rename "Portal" to "ScrollPortal"?
@@ -59,6 +69,8 @@ pub struct Portal<W: Widget + ?Sized> {
     scrollbar_vertical: WidgetPod<ScrollBar>,
     scrollbar_vertical_visible: bool,
     nanos_since_last_pointer_move: Option<u64>,
+    observe_viewport: bool,
+    reported_viewport: Option<PortalViewportChanged>,
 }
 
 // --- MARK: BUILDERS
@@ -78,6 +90,8 @@ impl<W: Widget + ?Sized> Portal<W> {
             scrollbar_vertical: WidgetPod::new(ScrollBar::new(Axis::Vertical, 0.0, 0.0)),
             scrollbar_vertical_visible: false,
             nanos_since_last_pointer_move: None,
+            observe_viewport: false,
+            reported_viewport: None,
         }
     }
 
@@ -95,6 +109,13 @@ impl<W: Widget + ?Sized> Portal<W> {
     ///   the mouse wheel can't be used to vertically scroll either.
     pub fn constrain_vertical(mut self, constrain: bool) -> Self {
         self.constrain_vertical = constrain;
+        self
+    }
+
+    /// Enables changed-only viewport notifications from compose. No polling.
+    /// Ordinary portals keep their original no-action behavior by default.
+    pub fn observe_viewport_changes(mut self) -> Self {
+        self.observe_viewport = true;
         self
     }
 
@@ -377,6 +398,16 @@ impl<W: Widget + FromDynWidget + ?Sized> Portal<W> {
         pos_changed
     }
 
+    /// Acknowledge geometry already reconciled by a controlling view. This
+    /// suppresses only an identical viewport notification; subsequent native
+    /// scroll or layout changes are still reported normally.
+    pub fn acknowledge_viewport(this: &mut WidgetMut<'_, Self>) {
+        this.widget.reported_viewport = Some(PortalViewportChanged {
+            position: this.widget.viewport_pos,
+            size: this.ctx.content_box().size(),
+        });
+    }
+
     /// Translates the scrolling "position" of the container.
     pub fn pan_viewport_by(this: &mut WidgetMut<'_, Self>, translation: Vec2) -> bool {
         Self::set_viewport_pos(this, this.widget.viewport_pos + translation)
@@ -409,7 +440,7 @@ impl<W: Widget> UsesProperty<AutoHideScrollBar> for Portal<W> {}
 
 // --- MARK: IMPL WIDGET
 impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
-    type Action = NoAction;
+    type Action = PortalViewportChanged;
 
     fn on_pointer_event(
         &mut self,
@@ -835,6 +866,19 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
             &mut self.child,
             Vec2::new(-self.viewport_pos.x, -self.viewport_pos.y),
         );
+        if self.observe_viewport {
+            let viewport = PortalViewportChanged {
+                position: self.viewport_pos,
+                size: ctx.content_box().size(),
+            };
+            let previous = self.reported_viewport.replace(viewport);
+            // Establish the initial baseline without a redundant action. A
+            // parent already lays out its new child; only subsequent native
+            // viewport changes need notification.
+            if previous.is_some_and(|old| old != viewport) {
+                ctx.submit_action::<PortalViewportChanged>(viewport);
+            }
+        }
     }
 
     fn paint(
