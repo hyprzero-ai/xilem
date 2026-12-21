@@ -1,10 +1,12 @@
 // Copyright 2024 the Xilem Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant as PollInstant};
 
 use accesskit_winit::Adapter;
 use copypasta::nop_clipboard::NopClipboardContext;
@@ -28,7 +30,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::error::EventLoopError;
 use winit::event::{DeviceEvent as WinitDeviceEvent, DeviceId, WindowEvent as WinitWindowEvent};
-use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, OwnedDisplayHandle};
 use winit::window::{Window as WindowHandle, WindowAttributes, WindowId as HandleId};
 
 use crate::app::{
@@ -133,6 +135,48 @@ pub struct Window {
     event_reducer: WindowEventReducer,
     pub(crate) render_root: RenderRoot,
     pub(crate) base_color: Color,
+    gpu_frames: GpuFrames,
+}
+
+/// Bounded submissions on the existing renderer queue. Completion only retires
+/// a token; it never retains a window or touches a removed widget tree.
+#[derive(Default)]
+struct GpuFrames {
+    pending: VecDeque<Arc<AtomicBool>>,
+    device: Option<usize>,
+    deferred: bool,
+    occluded: bool,
+}
+
+impl GpuFrames {
+    const LIMIT: usize = 2;
+
+    fn retire(&mut self) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|done| done.load(Ordering::Acquire))
+        {
+            self.pending.pop_front();
+        }
+    }
+
+    fn admit(&mut self, resizing: bool) -> bool {
+        self.retire();
+        let ready = self.has_capacity(resizing);
+        self.deferred = !ready;
+        ready
+    }
+
+    fn has_capacity(&self, resizing: bool) -> bool {
+        self.pending.len() < Self::LIMIT && (!resizing || self.pending.is_empty())
+    }
+
+    fn submitted(&mut self, queue: &wgpu::Queue) {
+        let done = Arc::new(AtomicBool::new(false));
+        self.pending.push_back(done.clone());
+        queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+    }
 }
 
 impl Window {
@@ -167,6 +211,7 @@ impl Window {
                 },
             ),
             base_color,
+            gpu_frames: GpuFrames::default(),
         }
     }
 
@@ -210,6 +255,8 @@ pub struct MasonryState {
     is_suspended: bool,
     render_cx: RenderContext,
     renderer: ImagingRenderer,
+    async_presentation: bool,
+    gpu_poll_deadline: Option<PollInstant>,
     // TODO: Winit doesn't seem to let us create these proxies from within the loop
     // The reasons for this are unclear
     event_loop_proxy: EventLoopProxy,
@@ -418,6 +465,9 @@ impl MasonryState {
             is_suspended: true,
             render_cx,
             renderer: ImagingRenderer::new(),
+            // Same-binary rollback for native attribution.
+            async_presentation: std::env::var("FERMENT_UI_ASYNC_PRESENT").as_deref() != Ok("0"),
+            gpu_poll_deadline: None,
             event_loop_proxy,
             #[cfg(feature = "tracy")]
             frame: None,
@@ -634,7 +684,27 @@ impl MasonryState {
         if size.width == 0 || size.height == 0 {
             // Surface can't have a dimension of zero, remove the stale surface to save memory.
             self.surfaces.remove(&handle_id);
+            window.gpu_frames.deferred = false;
             return;
+        }
+
+        if self.async_presentation {
+            if let Some(device) = window.gpu_frames.device {
+                // Poll only completed work. Waiting for a frame here serializes
+                // native input, CPU encoding and GPU execution on the UI thread.
+                if let Err(err) = self.render_cx.devices[device]
+                    .device
+                    .poll(wgpu::PollType::Poll)
+                {
+                    tracing::error!("Polling UI GPU completion failed: {err}");
+                }
+            }
+            let resizing = self.surfaces.get(&handle_id).is_none_or(|surface| {
+                surface.config.width != size.width || surface.config.height != size.height
+            });
+            if !window.gpu_frames.admit(resizing) {
+                return;
+            }
         }
 
         // Get the existing surface or create a new one
@@ -722,7 +792,14 @@ impl MasonryState {
             root_scene,
             &overlays,
         );
-        Self::render(surface, window, frame, &self.render_cx, &mut self.renderer);
+        Self::render(
+            surface,
+            window,
+            frame,
+            &self.render_cx,
+            &mut self.renderer,
+            self.async_presentation,
+        );
         #[cfg(feature = "tracy")]
         drop(self.frame.take());
         if let Some(tree_update) = tree_update {
@@ -738,8 +815,10 @@ impl MasonryState {
         frame: PreparedFrame<'_>,
         render_cx: &RenderContext,
         renderer: &mut ImagingRenderer,
+        async_presentation: bool,
     ) {
         let dev_id = surface.dev_id;
+        window.gpu_frames.device = Some(dev_id);
         let device = &render_cx.devices[dev_id].device;
         let queue = &render_cx.devices[dev_id].queue;
         let acquired = {
@@ -771,7 +850,14 @@ impl MasonryState {
             );
             return;
         }
-        Self::present_surface(surface, surface_texture, &window.handle, device, queue);
+        Self::present_surface(
+            surface,
+            surface_texture,
+            window,
+            device,
+            queue,
+            async_presentation,
+        );
     }
 
     fn acquire_surface_texture(
@@ -822,9 +908,10 @@ impl MasonryState {
     fn present_surface(
         surface: &RenderSurface<'_>,
         surface_texture: wgpu::SurfaceTexture,
-        window: &WindowHandle,
+        window: &mut Window,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        async_presentation: bool,
     ) {
         // Copy the new surface content to the surface.
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -839,9 +926,12 @@ impl MasonryState {
                 .create_view(&wgpu::TextureViewDescriptor::default()),
         );
         queue.submit([encoder.finish()]);
-        window.pre_present_notify();
+        if async_presentation {
+            window.gpu_frames.submitted(queue);
+        }
+        window.handle.pre_present_notify();
         queue.present(surface_texture);
-        {
+        if !async_presentation {
             let _render_poll_span =
                 tracing::info_span!("Waiting for GPU to finish rendering").entered();
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -981,6 +1071,12 @@ impl MasonryState {
                     .render_root
                     .handle_text_event(TextEvent::WindowFocusChange(new_focus));
             }
+            WinitWindowEvent::Occluded(occluded) => {
+                window.gpu_frames.occluded = occluded;
+                if !occluded && window.gpu_frames.deferred {
+                    window.handle.request_redraw();
+                }
+            }
             _ => (),
         }
 
@@ -1059,7 +1155,62 @@ impl MasonryState {
 
     // --- MARK: EMPTY WINIT HANDLERS
     /// Delegate method for [`ApplicationHandler::about_to_wait()`].
-    pub fn handle_about_to_wait(&mut self, _: &ActiveEventLoop) {}
+    /// Call after choosing the host's control flow: pending GPU completions may
+    /// shorten its sleep, never postpone an earlier application deadline.
+    pub fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.async_presentation {
+            return;
+        }
+        let devices: HashSet<_> = self
+            .windows
+            .iter()
+            .filter(|(_, window)| !window.gpu_frames.pending.is_empty())
+            .filter_map(|(_, window)| window.gpu_frames.device)
+            .collect();
+        for id in devices {
+            if let Err(err) = self.render_cx.devices[id].device.poll(wgpu::PollType::Poll) {
+                tracing::error!("Polling UI GPU completion failed: {err}");
+            }
+        }
+        let mut pending = false;
+        let now = PollInstant::now();
+        let mut wake: Option<PollInstant> = None;
+        for (handle_id, window) in &mut self.windows {
+            window.gpu_frames.retire();
+            pending |= !window.gpu_frames.pending.is_empty();
+            let size = window.render_root.size();
+            let resizing = self.surfaces.get(handle_id).is_none_or(|surface| {
+                surface.config.width != size.width || surface.config.height != size.height
+            });
+            if window.gpu_frames.deferred
+                && !window.gpu_frames.occluded
+                && !self.is_suspended
+                && window.gpu_frames.has_capacity(resizing)
+            {
+                window.gpu_frames.deferred = false;
+                window.handle.request_redraw();
+            }
+        }
+        if let Some(previous) = self.gpu_poll_deadline.take()
+            && event_loop.control_flow() == ControlFlow::WaitUntil(previous)
+        {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+        if pending {
+            let poll = now + Duration::from_millis(2);
+            wake = Some(wake.map_or(poll, |earlier| earlier.min(poll)));
+        }
+        if let Some(deadline) = wake {
+            match event_loop.control_flow() {
+                ControlFlow::Poll => (),
+                ControlFlow::WaitUntil(earlier) if earlier <= deadline => (),
+                _ => {
+                    self.gpu_poll_deadline = Some(deadline);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                }
+            }
+        }
+    }
 
     /// Delegate method for [`ApplicationHandler::new_events()`].
     pub fn handle_new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {}
@@ -1256,4 +1407,94 @@ fn create_surface(
         wgpu::PresentMode::AutoVsync,
     ))
     .unwrap()
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_work_is_bounded_and_resize_waits_for_retirement() {
+        let mut frames = GpuFrames::default();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        assert!(frames.admit(false));
+        frames.pending.push_back(first.clone());
+        assert!(frames.admit(false));
+        frames.pending.push_back(second.clone());
+        for _ in 0..1000 {
+            assert!(!frames.admit(false));
+            assert_eq!(frames.pending.len(), GpuFrames::LIMIT);
+        }
+        first.store(true, Ordering::Release);
+        frames.retire();
+        assert!(frames.deferred, "a saturated redraw still needs a retry");
+        assert!(
+            frames.has_capacity(false),
+            "retry as soon as one slot is free"
+        );
+        assert!(
+            !frames.has_capacity(true),
+            "resize must drain the old surface"
+        );
+        assert!(frames.admit(false));
+        assert!(
+            !frames.admit(true),
+            "a resize cannot reconfigure an in-flight surface"
+        );
+        second.store(true, Ordering::Release);
+        assert!(frames.admit(true));
+        assert!(frames.pending.is_empty());
+        assert!(!frames.deferred);
+    }
+
+    #[test]
+    fn late_completion_cannot_revive_a_closed_or_recreated_window() {
+        let old = Arc::new(AtomicBool::new(false));
+        let mut frames = GpuFrames::default();
+        frames.pending.push_back(old.clone());
+        frames = GpuFrames::default();
+        let current = Arc::new(AtomicBool::new(false));
+        frames.pending.push_back(current.clone());
+        old.store(true, Ordering::Release);
+        frames.retire();
+        assert_eq!(frames.pending.len(), 1);
+        assert!(!frames.admit(true));
+        current.store(true, Ordering::Release);
+        assert!(frames.admit(true));
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU; checks explicit device teardown, not a physical driver fault"]
+    fn pending_completion_retires_after_device_destruction() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("A real adapter is required for this test");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("UI completion teardown test"),
+            size: 4096,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buffer, 0, &[1; 4096]);
+        queue.submit([]);
+        let mut frames = GpuFrames::default();
+        frames.submitted(&queue);
+        device.destroy();
+        let deadline = PollInstant::now() + Duration::from_secs(2);
+        while !frames.pending.is_empty() && PollInstant::now() < deadline {
+            let _ = device.poll(wgpu::PollType::Poll);
+            frames.retire();
+            if !frames.pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(
+            frames.pending.is_empty(),
+            "destroyed device left a live token"
+        );
+        assert!(frames.admit(true));
+    }
 }
