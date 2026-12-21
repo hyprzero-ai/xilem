@@ -909,6 +909,9 @@ impl MasonryState {
                             }
                             Err(error) => {
                                 tracing::warn!(?error, "Unable to read clipboard contents");
+                                // Without text to paste it stays a key press,
+                                // so app shortcuts still receive Cmd+V.
+                                window.render_root.handle_text_event(TextEvent::Keyboard(k));
                             }
                         }
                     } else {
