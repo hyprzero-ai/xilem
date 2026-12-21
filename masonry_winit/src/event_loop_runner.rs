@@ -136,6 +136,41 @@ pub struct Window {
     pub(crate) render_root: RenderRoot,
     pub(crate) base_color: Color,
     gpu_frames: GpuFrames,
+    frame_pace: FramePace,
+}
+
+/// Coalesce dirty redraw requests onto the window's display cadence. This
+/// schedules no animation or idle repaint and never changes project time.
+#[derive(Default)]
+struct FramePace {
+    period: Option<Duration>,
+    next: Option<PollInstant>,
+}
+
+impl FramePace {
+    fn admit(&mut self, now: PollInstant, refresh_millihertz: Option<u32>) -> bool {
+        let period = refresh_millihertz
+            .filter(|rate| (1_000..=1_000_000).contains(rate))
+            .map_or(Duration::from_nanos(16_666_667), |rate| {
+                Duration::from_secs_f64(1000. / f64::from(rate))
+            });
+        if self.period != Some(period) {
+            self.period = Some(period);
+            self.next = None;
+        }
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        let remaining = self.next.map_or(period, |next| {
+            // Skip missed display slots, without a catch-up burst or drift.
+            Duration::from_nanos(
+                (period.as_nanos() - now.duration_since(next).as_nanos() % period.as_nanos())
+                    as u64,
+            )
+        });
+        self.next = Some(now + remaining);
+        true
+    }
 }
 
 /// Bounded submissions on the existing renderer queue. Completion only retires
@@ -212,6 +247,7 @@ impl Window {
             ),
             base_color,
             gpu_frames: GpuFrames::default(),
+            frame_pace: FramePace::default(),
         }
     }
 
@@ -256,6 +292,7 @@ pub struct MasonryState {
     render_cx: RenderContext,
     renderer: ImagingRenderer,
     async_presentation: bool,
+    frame_pacing: bool,
     gpu_poll_deadline: Option<PollInstant>,
     // TODO: Winit doesn't seem to let us create these proxies from within the loop
     // The reasons for this are unclear
@@ -467,6 +504,7 @@ impl MasonryState {
             renderer: ImagingRenderer::new(),
             // Same-binary rollback for native attribution.
             async_presentation: std::env::var("FERMENT_UI_ASYNC_PRESENT").as_deref() != Ok("0"),
+            frame_pacing: std::env::var("FERMENT_UI_FRAME_PACING").as_deref() != Ok("0"),
             gpu_poll_deadline: None,
             event_loop_proxy,
             #[cfg(feature = "tracy")]
@@ -566,6 +604,9 @@ impl MasonryState {
         }
 
         self.is_suspended = true;
+        for window in self.windows.values_mut() {
+            window.frame_pace = FramePace::default();
+        }
 
         // All surfaces needs to be cleared when suspended.
         // They will be recreated when resumed.
@@ -685,6 +726,7 @@ impl MasonryState {
             // Surface can't have a dimension of zero, remove the stale surface to save memory.
             self.surfaces.remove(&handle_id);
             window.gpu_frames.deferred = false;
+            window.frame_pace = FramePace::default();
             return;
         }
 
@@ -703,6 +745,18 @@ impl MasonryState {
                 surface.config.width != size.width || surface.config.height != size.height
             });
             if !window.gpu_frames.admit(resizing) {
+                return;
+            }
+            if self.frame_pacing
+                && !window.frame_pace.admit(
+                    PollInstant::now(),
+                    window
+                        .handle
+                        .current_monitor()
+                        .and_then(|monitor| monitor.refresh_rate_millihertz()),
+                )
+            {
+                window.gpu_frames.deferred = true;
                 return;
             }
         }
@@ -1073,6 +1127,7 @@ impl MasonryState {
             }
             WinitWindowEvent::Occluded(occluded) => {
                 window.gpu_frames.occluded = occluded;
+                window.frame_pace = FramePace::default();
                 if !occluded && window.gpu_frames.deferred {
                     window.handle.request_redraw();
                 }
@@ -1174,7 +1229,7 @@ impl MasonryState {
         }
         let mut pending = false;
         let now = PollInstant::now();
-        let mut wake: Option<PollInstant> = None;
+        let mut wake = None;
         for (handle_id, window) in &mut self.windows {
             window.gpu_frames.retire();
             pending |= !window.gpu_frames.pending.is_empty();
@@ -1187,8 +1242,12 @@ impl MasonryState {
                 && !self.is_suspended
                 && window.gpu_frames.has_capacity(resizing)
             {
-                window.gpu_frames.deferred = false;
-                window.handle.request_redraw();
+                if let Some(next) = window.frame_pace.next.filter(|next| *next > now) {
+                    wake = Some(wake.map_or(next, |earlier: PollInstant| earlier.min(next)));
+                } else {
+                    window.gpu_frames.deferred = false;
+                    window.handle.request_redraw();
+                }
             }
         }
         if let Some(previous) = self.gpu_poll_deadline.take()
@@ -1412,6 +1471,47 @@ fn create_surface(
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+
+    #[test]
+    fn display_cadence_coalesces_bursts_without_drifting_or_catching_up() {
+        let mut pace = FramePace::default();
+        let start = PollInstant::now();
+        let period = Duration::from_secs_f64(1. / 120.);
+        assert!(pace.admit(start, Some(120_000)));
+        for micros in 1..8000 {
+            assert!(!pace.admit(start + Duration::from_micros(micros), Some(120_000)));
+        }
+        for frame in 1..=120 {
+            let slot = start + period * frame;
+            // Timer delivery can be late; it must not move the next slot.
+            assert!(pace.admit(slot + Duration::from_micros(200), Some(120_000)));
+            assert_eq!(pace.next, Some(slot + period));
+            assert!(!pace.admit(slot + Duration::from_micros(201), Some(120_000)));
+        }
+        let resumed = start + Duration::from_secs(30);
+        assert!(pace.admit(resumed, Some(120_000)));
+        assert!(pace.next.unwrap() > resumed);
+        assert!(pace.next.unwrap() <= resumed + period);
+        assert!(!pace.admit(resumed, Some(120_000)));
+    }
+
+    #[test]
+    fn windows_keep_independent_display_rates_and_reset_on_a_monitor_change() {
+        let start = PollInstant::now();
+        let mut fast = FramePace::default();
+        let mut slow = FramePace::default();
+        assert!(fast.admit(start, Some(120_000)));
+        assert!(slow.admit(start, Some(60_000)));
+        let halfway = start + Duration::from_secs_f64(1. / 120.);
+        assert!(fast.admit(halfway, Some(120_000)));
+        assert!(!slow.admit(halfway, Some(60_000)));
+        assert!(slow.admit(halfway, Some(120_000)));
+        assert_eq!(fast.next, slow.next);
+        let mut unknown = FramePace::default();
+        assert!(unknown.admit(start, None));
+        assert_eq!(unknown.period, Some(Duration::from_nanos(16_666_667)));
+        assert!(!unknown.admit(halfway, Some(0)));
+    }
 
     #[test]
     fn in_flight_work_is_bounded_and_resize_waits_for_retirement() {
