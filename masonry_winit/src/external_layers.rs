@@ -220,6 +220,26 @@ impl NativeLayer {
     pub fn as_ptr(&self) -> *mut core::ffi::c_void {
         objc2::rc::Retained::as_ptr(&self.layer).cast_mut().cast()
     }
+
+    /// Show only `[x, y, width, height]` of the layer's content, in unit
+    /// coordinates of the content, scaled to the layer's bounds (Core
+    /// Animation's `contentsRect`): a picture cropped to fill its place.
+    /// `[0, 0, 1, 1]` shows all of it. Main thread only, like the layer's place.
+    pub fn set_contents_rect(&self, [x, y, width, height]: [f64; 4]) {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_quartz_core::CATransaction;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.layer
+            .setContentsRect(CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)));
+        CATransaction::commit();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NativeLayer {
+    /// Platform layers exist only on macOS so far.
+    pub fn set_contents_rect(&self, _: [f64; 4]) {}
 }
 
 // SAFETY: Metal lets any thread take drawables from a `CAMetalLayer` and
