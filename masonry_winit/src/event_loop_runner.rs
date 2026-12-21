@@ -137,6 +137,7 @@ pub struct Window {
     pub(crate) base_color: Color,
     gpu_frames: GpuFrames,
     frame_pace: FramePace,
+    submitted_frames: u64,
 }
 
 /// Coalesce dirty redraw requests onto the window's display cadence. This
@@ -248,6 +249,7 @@ impl Window {
             base_color,
             gpu_frames: GpuFrames::default(),
             frame_pace: FramePace::default(),
+            submitted_frames: 0,
         }
     }
 
@@ -985,6 +987,7 @@ impl MasonryState {
         }
         window.handle.pre_present_notify();
         queue.present(surface_texture);
+        window.submitted_frames = window.submitted_frames.saturating_add(1);
         if !async_presentation {
             let _render_poll_span =
                 tracing::info_span!("Waiting for GPU to finish rendering").entered();
@@ -1413,6 +1416,15 @@ impl MasonryState {
             .window_id_to_handle_id
             .get(&window_id)
             .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"))
+    }
+
+    /// Successful native frame submissions for this live window. Deferred
+    /// redraw requests are not frames. This is not GPU completion or scanout.
+    pub fn submitted_frames(&self, window_id: WindowId) -> Option<u64> {
+        self.window_id_to_handle_id
+            .get(&window_id)
+            .and_then(|id| self.windows.get(id))
+            .map(|window| window.submitted_frames)
     }
 
     pub(crate) fn window_mut(&mut self, window_id: WindowId) -> &mut Window {
