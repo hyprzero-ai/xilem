@@ -264,34 +264,23 @@ impl RenderContext {
         self.configure_surface(surface);
     }
 
-    /// Handles changes of the window resizing state for a surface.
-    ///
-    /// On macOS/Metal, interactive window resizing is driven by `CoreAnimation` transactions. During
-    /// that phase, enabling `present_with_transaction` avoids visible jitter.
+    /// Match the presentation mode to AppKit's actual interactive resize phase.
+    /// A window zoom also delivers a resize event, outside that phase.
     #[cfg(target_os = "macos")]
-    pub(crate) fn on_window_resize_state_change(
+    pub(crate) fn sync_live_resize(
         &self,
         surface: &mut RenderSurface<'_>,
-        resizing: bool,
+        window: &winit::window::Window,
     ) {
+        let resizing = window_is_in_live_resize(window);
         if surface.resizing == resizing {
             return;
         }
-
-        #[allow(
-            unsafe_code,
-            reason = "We only mutate a backend-specific flag on the Metal HAL surface when the runtime backend matches Metal"
-        )]
-        unsafe {
-            if let Some(hal_surface) = surface.surface.as_hal::<::wgpu::hal::api::Metal>() {
-                let guard = hal_surface.render_layer().lock();
-                guard.setPresentsWithTransaction(resizing);
-            }
+        if let Some(layer) = Self::window_layer(surface) {
+            layer.setPresentsWithTransaction(resizing);
+            tracing::debug!(target: "ferment.window.resize", resizing, "Metal live resize presentation");
+            self.configure_surface(surface);
         }
-
-        // The flag affects presentation behavior and must be applied via reconfigure.
-        self.configure_surface(surface);
-
         surface.resizing = resizing;
     }
 
@@ -436,6 +425,34 @@ fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, Texture
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
     (target_texture, target_view)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "Read the live resize state of winit's borrowed AppKit view"
+)]
+fn window_is_in_live_resize(window: &winit::window::Window) -> bool {
+    use objc2::{
+        MainThreadMarker, msg_send,
+        runtime::{AnyObject, Bool},
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Some(_main_thread) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+    // SAFETY: winit supplies a live NSView while `window` is borrowed. The
+    // query is made on the main thread and no reference escapes the call.
+    let view: &AnyObject = unsafe { handle.ns_view.cast().as_ref() };
+    let resizing: Bool = unsafe { msg_send![view, inLiveResize] };
+    resizing.as_bool()
 }
 
 /// Combination of surface and its configuration.

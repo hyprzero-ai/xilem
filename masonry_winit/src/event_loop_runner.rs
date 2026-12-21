@@ -315,9 +315,6 @@ pub struct MasonryState {
 
     surfaces: HashMap<HandleId, RenderSurface<'static>>,
     windows: HashMap<HandleId, Window>,
-    /// On Metal, we need to track the state of resize requests to avoid jitter.
-    #[cfg(target_os = "macos")]
-    resized_window: Option<HandleId>,
 
     clipboard_cx: Box<dyn ClipboardProvider>,
 
@@ -532,8 +529,6 @@ impl MasonryState {
             window_id_to_handle_id: HashMap::new(),
             windows: HashMap::new(),
             surfaces: HashMap::new(),
-            #[cfg(target_os = "macos")]
-            resized_window: None,
 
             clipboard_cx,
 
@@ -787,11 +782,6 @@ impl MasonryState {
 
         // Get the existing surface or create a new one
         let surface = if let Some(surface) = self.surfaces.get_mut(&handle_id) {
-            #[cfg(target_os = "macos")]
-            if self.resized_window == Some(handle_id) {
-                self.render_cx.on_window_resize_state_change(surface, true);
-            }
-
             // The window might have been resized, make sure the surface dimensions match.
             if surface.config.width != size.width || surface.config.height != size.height {
                 let _span = tracing::info_span!("Resizing surface").entered();
@@ -848,9 +838,7 @@ impl MasonryState {
         }
 
         #[cfg(target_os = "macos")]
-        if self.resized_window == Some(handle_id) {
-            self.render_cx.on_window_resize_state_change(surface, true);
-        }
+        self.render_cx.sync_live_resize(surface, &window.handle);
 
         let (visual_layers, tree_update) = window.render_root.redraw();
         // Ferment patch: `External` placeholders become transparent holes in
@@ -1144,24 +1132,6 @@ impl MasonryState {
             }
         }
 
-        // On macOS, interactive resizing needs special presentation behavior on Metal to avoid
-        // visible jitter.
-        #[cfg(target_os = "macos")]
-        match event {
-            WinitWindowEvent::Resized(_)
-            | WinitWindowEvent::RedrawRequested
-            | WinitWindowEvent::Moved(_) => {}
-            _ => {
-                if let Some(surface) = self
-                    .resized_window
-                    .take()
-                    .and_then(|id| self.surfaces.get_mut(&id))
-                {
-                    self.render_cx.on_window_resize_state_change(surface, false);
-                }
-            }
-        }
-
         match event {
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 window
@@ -1175,14 +1145,6 @@ impl MasonryState {
                 app_driver.on_close_requested(window.id, &mut DriverCtx::new(self, event_loop));
             }
             WinitWindowEvent::Resized(size) => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.resized_window = Some(handle_id);
-                    if let Some(surface) = self.surfaces.get_mut(&handle_id) {
-                        self.render_cx.on_window_resize_state_change(surface, true);
-                    }
-                }
-
                 window
                     .render_root
                     .handle_window_event(WindowEvent::Resize(size));
