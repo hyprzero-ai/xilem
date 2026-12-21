@@ -173,6 +173,7 @@ pub(crate) struct RenderRootState {
 
     /// Whether to paint widget's bounding boxes and other visual helpers.
     pub(crate) debug_paint: bool,
+    pub(crate) repaint_debug: Option<super::repaint_debug::RepaintDebug>,
 }
 
 pub(crate) struct MutateCallback {
@@ -377,6 +378,7 @@ impl RenderRoot {
                 access_tree_active: false,
                 scale_factor,
                 debug_paint,
+                repaint_debug: super::repaint_debug::RepaintDebug::from_env(),
             },
             property_arena: PropertyArena::new(default_properties),
             widget_arena: WidgetArena {

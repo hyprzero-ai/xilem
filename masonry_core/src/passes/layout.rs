@@ -415,7 +415,19 @@ pub(crate) fn run_layout_on(
     };
 
     // Run the widget's layout
+    let diagnostic_start = ctx
+        .global_state
+        .repaint_debug
+        .as_ref()
+        .map(|_| crate::util::Instant::now());
     widget.layout(&mut ctx, &props, content_box_size);
+    if let Some(start) = diagnostic_start {
+        ctx.global_state
+            .repaint_debug
+            .as_mut()
+            .unwrap()
+            .layout(id, start.elapsed());
+    }
 
     // If children are stashed, the layout pass will not recurse over them.
     // We reset need_layout and request_layout to false directly instead.

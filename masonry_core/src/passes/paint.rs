@@ -97,6 +97,15 @@ fn paint_widget(
 
     state.paint_layer_mode = PaintLayerMode::Inline;
     if (state.request_pre_paint || state.request_paint || state.request_post_paint) && !is_stashed {
+        let diagnostic_start = global_state
+            .repaint_debug
+            .as_ref()
+            .map(|_| crate::util::Instant::now());
+        let diagnostic_phases = [
+            state.request_pre_paint,
+            state.request_paint,
+            state.request_post_paint,
+        ];
         if trace {
             trace!("Painting widget '{}' {}", widget.short_type_name(), id);
         }
@@ -134,6 +143,13 @@ fn paint_widget(
             let sink_dyn: &mut dyn PaintSink = post_scene;
             let mut painter = Painter::new(sink_dyn);
             widget.post_paint(&mut ctx, &props, &mut painter);
+        }
+        if let Some(start) = diagnostic_start {
+            ctx.global_state
+                .repaint_debug
+                .as_mut()
+                .unwrap()
+                .paint(id, diagnostic_phases, start.elapsed());
         }
     }
 
@@ -314,6 +330,11 @@ pub(crate) fn run_paint_pass(root: &mut RenderRoot) -> VisualLayerPlan {
     }
 
     root.global_state.scene_cache = scene_cache;
+
+    if let Some(mut diagnostic) = root.global_state.repaint_debug.take() {
+        diagnostic.finish_frame(root, &mut layers);
+        root.global_state.repaint_debug = Some(diagnostic);
+    }
 
     VisualLayerPlan { layers }
 }

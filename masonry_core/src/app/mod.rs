@@ -5,6 +5,7 @@
 
 mod layer_stack;
 mod render_root;
+mod repaint_debug;
 mod tracing_backend;
 mod visual_layers;
 
