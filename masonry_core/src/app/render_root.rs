@@ -1031,6 +1031,14 @@ impl RenderRoot {
         self.global_state.access_tree_active && self.root_state().needs_accessibility
     }
 
+    /// Ferment patch: whether [`redraw`](Self::redraw) would now produce
+    /// anything new — a widget to paint, one that moved (the compose pass marks
+    /// it), or an accessibility update. False after an animation frame that
+    /// changed nothing visible: the host may keep its last frame on screen.
+    pub fn needs_redraw(&self) -> bool {
+        self.root_state().needs_paint || self.needs_accessibility()
+    }
+
     /// Returns `true` if something requires a rewrite pass or a re-render.
     pub fn needs_rewrite_passes(&self) -> bool {
         self.root_state().needs_rewrite_passes() || self.global_state.needs_rewrite_passes()

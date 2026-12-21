@@ -138,6 +138,10 @@ pub struct Window {
     gpu_frames: GpuFrames,
     frame_pace: FramePace,
     submitted_frames: u64,
+    /// Ferment patch: the base color of the last frame shown, if the last
+    /// plan Masonry painted reached the screen. An animation frame that
+    /// changes nothing then keeps that frame (see `redraw`).
+    shown: Option<Color>,
 }
 
 /// Coalesce dirty redraw requests onto the window's display cadence. This
@@ -250,6 +254,7 @@ impl Window {
             gpu_frames: GpuFrames::default(),
             frame_pace: FramePace::default(),
             submitted_frames: 0,
+            shown: None,
         }
     }
 
@@ -729,6 +734,7 @@ impl MasonryState {
             self.surfaces.remove(&handle_id);
             window.gpu_frames.deferred = false;
             window.frame_pace = FramePace::default();
+            window.shown = None;
             return;
         }
 
@@ -778,6 +784,8 @@ impl MasonryState {
             }
             surface
         } else {
+            // A new surface shows nothing yet.
+            window.shown = None;
             let devices_before = self.render_cx.devices.len();
             let surface = create_surface(&mut self.render_cx, window.handle.clone(), size);
             let dev_id = surface.dev_id;
@@ -815,6 +823,14 @@ impl MasonryState {
         let animation_continues = window.render_root.needs_anim();
         self.last_anim = animation_continues.then_some(now);
 
+        // Ferment patch: an animation frame that painted, moved and described
+        // nothing new keeps the frame already on screen — no scene, no GPU
+        // work, no present. Polls that ride on animation frames (a playing
+        // clock, a pending save) then cost no window frames.
+        if window.shown == Some(window.base_color) && !window.render_root.needs_redraw() {
+            return;
+        }
+
         #[cfg(target_os = "macos")]
         if self.resized_window == Some(handle_id) {
             self.render_cx.on_window_resize_state_change(surface, true);
@@ -848,7 +864,8 @@ impl MasonryState {
             root_scene,
             &overlays,
         );
-        Self::render(
+        let base_color = window.base_color;
+        let shown = Self::render(
             surface,
             window,
             frame,
@@ -856,6 +873,7 @@ impl MasonryState {
             &mut self.renderer,
             self.async_presentation,
         );
+        window.shown = shown.then_some(base_color);
         #[cfg(feature = "tracy")]
         drop(self.frame.take());
         if let Some(tree_update) = tree_update {
@@ -872,7 +890,7 @@ impl MasonryState {
         render_cx: &RenderContext,
         renderer: &mut ImagingRenderer,
         async_presentation: bool,
-    ) {
+    ) -> bool {
         let dev_id = surface.dev_id;
         window.gpu_frames.device = Some(dev_id);
         let device = &render_cx.devices[dev_id].device;
@@ -882,7 +900,7 @@ impl MasonryState {
             Self::acquire_surface_texture(surface, window, render_cx)
         };
         let Some(surface_texture) = acquired else {
-            return;
+            return false;
         };
 
         let _render_span = tracing::info_span!(
@@ -904,7 +922,7 @@ impl MasonryState {
                 backend = ImagingRenderer::BACKEND_NAME,
                 "Couldn't render Masonry content into target texture: {err}"
             );
-            return;
+            return false;
         }
         Self::present_surface(
             surface,
@@ -914,6 +932,7 @@ impl MasonryState {
             queue,
             async_presentation,
         );
+        true
     }
 
     fn acquire_surface_texture(
