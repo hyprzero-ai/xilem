@@ -859,7 +859,10 @@ impl RenderRoot {
     ///
     /// See the [passes documentation](crate::doc::pass_system) for details.
     pub(crate) fn run_rewrite_passes(&mut self) {
-        const REWRITE_PASSES_MAX: usize = 4;
+        // Upstream: 4. A hover that moves onto a rebuilt canvas costs a
+        // rebuild round and then a round for the new accessibility nodes
+        // (hyprzero issue 135).
+        const REWRITE_PASSES_MAX: usize = 5;
         // A setup can add widgets whose own setup is queued by the update
         // passes that follow it; drain those before layout too, up to a bound.
         const SETUP_PASSES_MAX: usize = 4;

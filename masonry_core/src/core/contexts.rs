@@ -2160,9 +2160,10 @@ impl UpdateCtx<'_> {
     /// rewrite round, before its layout pass.
     ///
     /// Queued on [`WidgetAdded`](crate::core::Update::WidgetAdded), it is the
-    /// widget's first setup and runs before its first layout. Queued after this
-    /// round's layout (a hover, focus or disabled change found by a later
-    /// pass), it runs in the next round's setup step.
+    /// widget's first setup and runs before its first layout. Queued on a focus
+    /// or disabled change, it also runs in this round: those passes run before
+    /// the setup step. Queued after this round's layout (a hover change from
+    /// the pointer pass), it runs in the next round's setup step.
     /// [`mutate_self_later`](Self::mutate_self_later) always waits for the next
     /// round's mutate pass.
     pub fn setup_self_later(&mut self, f: impl FnOnce(WidgetMut<'_, dyn Widget>) + Send + 'static) {
