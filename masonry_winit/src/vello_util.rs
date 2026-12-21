@@ -60,7 +60,15 @@ pub(crate) struct DeviceHandle {
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
     pub(crate) fn new(display: OwnedDisplayHandle) -> Self {
-        let backends = wgpu::Backends::from_env().unwrap_or_default();
+        // Windows presents with Vulkan or DX12. An OpenGL backend that only
+        // lists adapters still makes a context, which loads the display
+        // driver's OpenGL library; that library can crash while the process
+        // exits. `WGPU_BACKEND` still selects OpenGL when asked for.
+        let backends = wgpu::Backends::from_env().unwrap_or(if cfg!(windows) {
+            wgpu::Backends::all() - wgpu::Backends::GL
+        } else {
+            wgpu::Backends::all()
+        });
         let flags = wgpu::InstanceFlags::from_build_config().with_env();
         let backend_options = wgpu::BackendOptions::from_env_or_default();
         let instance = Instance::new(wgpu::InstanceDescriptor {
