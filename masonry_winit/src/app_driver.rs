@@ -157,6 +157,32 @@ pub trait AppDriver {
 
     /// Called when Masonry has created its WGPU device.
     fn on_wgpu_ready(&mut self, _wgpu: &WgpuContext<'_>) {}
+
+    /// Ferment patch: the native layers that show a window's `External`
+    /// widgets changed — one appeared, moved, was resized or went away.
+    /// `layers` is the window's full current list, in painter order; a window
+    /// closed while it had layers reports an empty list once. Present into a
+    /// layer with wgpu; the host places it under the window's own layer and
+    /// removes it when its widget stops painting as `External`.
+    fn on_external_layers(
+        &mut self,
+        _window_id: WindowId,
+        _layers: &[crate::external_layers::ExternalLayer],
+    ) {
+    }
+
+    /// Ferment patch: the content of an `External` widget whose native layer
+    /// goes *over* the window's own layer — no hole is cut; the host shows
+    /// what the source describes there and masks it under menus and tooltips.
+    /// `None` (the default) keeps the widget's layer under the window. Asked
+    /// for every placeholder on every frame Masonry paints.
+    fn external_overlay(
+        &mut self,
+        _window_id: WindowId,
+        _widget_id: WidgetId,
+    ) -> Option<std::sync::Arc<dyn crate::external_layers::OverlaySource>> {
+        None
+    }
 }
 
 impl DriverCtx<'_> {

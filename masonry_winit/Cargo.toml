@@ -41,6 +41,12 @@ copypasta = "0.10.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 # We need Metal to interact with CoreAnimation during window resizing.
 wgpu = { workspace = true, features = ["metal"] }
+# Native layers under and over the window's own layer.
+objc2 = "0.6.3"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CGAffineTransform", "CGColor", "CGPath"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSValue"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CABase", "CAAnimation", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CAMetalLayer", "CAShapeLayer", "CATransaction"] }
 
 [dev-dependencies]
 # We don't use the "workspace" dependency here, because this makes a loop in publishing.

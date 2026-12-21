@@ -1039,6 +1039,19 @@ impl RenderRoot {
         self.root_state().needs_paint || self.needs_accessibility()
     }
 
+    /// Ferment patch: where the layers above the base one (menus, tooltips)
+    /// cover the window, in window coordinates — what a platform layer placed
+    /// over the base layer's content must leave uncovered.
+    pub fn upper_layer_bounds(&self) -> Vec<Rect> {
+        self.layer_root_ids()
+            .into_iter()
+            .skip(1)
+            .filter_map(|id| self.get_widget(id))
+            .map(|widget| widget.ctx().bounding_box())
+            .filter(|rect| rect.area() > 0.)
+            .collect()
+    }
+
     /// Returns `true` if something requires a rewrite pass or a re-render.
     pub fn needs_rewrite_passes(&self) -> bool {
         self.root_state().needs_rewrite_passes() || self.global_state.needs_rewrite_passes()

@@ -186,7 +186,17 @@ impl RenderContext {
         {
             (
                 CompositeAlphaMode::PostMultiplied,
-                TextureBlitter::new(&device_handle.device, format),
+                // Ferment patch: Core Animation composites a layer's pixels as
+                // premultiplied, while Vello writes separated alpha. Premultiply
+                // in the blit — a no-op for opaque pixels — so the transparent
+                // holes over native layers stay clear.
+                if cfg!(target_os = "macos") {
+                    TextureBlitterBuilder::new(&device_handle.device, format)
+                        .blend_state(PREMUL_BLEND_STATE)
+                        .build()
+                } else {
+                    TextureBlitter::new(&device_handle.device, format)
+                },
             )
         } else if capabilities
             .alpha_modes
@@ -283,6 +293,25 @@ impl RenderContext {
         self.configure_surface(surface);
 
         surface.resizing = resizing;
+    }
+
+    /// Ferment patch: the window's own `CAMetalLayer`, under which native
+    /// layers for `External` widgets go.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn window_layer(
+        surface: &RenderSurface<'_>,
+    ) -> Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>> {
+        #[allow(
+            unsafe_code,
+            reason = "only reads the layer of a Metal HAL surface when the runtime backend is Metal"
+        )]
+        // SAFETY: `as_hal` hands out the backend surface only when its backend is Metal.
+        unsafe {
+            surface
+                .surface
+                .as_hal::<::wgpu::hal::api::Metal>()
+                .map(|hal| hal.render_layer().lock().clone())
+        }
     }
 
     pub(crate) fn set_present_mode(

@@ -20,10 +20,10 @@ use masonry_core::core::{
 };
 use masonry_core::peniko::Color;
 use masonry_core::util::Instant;
+use masonry_imaging::PreparedFrame;
 use masonry_imaging::texture_render::{
     RenderTarget as ImagingRenderTarget, Renderer as ImagingRenderer,
 };
-use masonry_imaging::{Layer as ImagingLayer, PreparedFrame};
 use tracing::{info, info_span, trace};
 use ui_events_winit::{WindowEventReducer, WindowEventTranslation};
 use winit::application::ApplicationHandler;
@@ -142,6 +142,8 @@ pub struct Window {
     /// plan Masonry painted reached the screen. An animation frame that
     /// changes nothing then keeps that frame (see `redraw`).
     shown: Option<Color>,
+    #[cfg(target_os = "macos")]
+    native_layers: crate::external_layers::NativeLayers,
 }
 
 /// Coalesce dirty redraw requests onto the window's display cadence. This
@@ -255,6 +257,8 @@ impl Window {
             frame_pace: FramePace::default(),
             submitted_frames: 0,
             shown: None,
+            #[cfg(target_os = "macos")]
+            native_layers: Default::default(),
         }
     }
 
@@ -327,6 +331,12 @@ pub struct MasonryState {
     /// Windows that are scheduled to be created in the next resumed event.
     new_windows: Vec<NewWindow>,
     need_first_frame: Vec<HandleId>,
+    /// Ferment patch: windows closed while they showed native layers. Once the
+    /// driver's callbacks of an event return (`handle_signals` ends every
+    /// event that calls them), the app learns that their layers went away
+    /// (see `report_closed_layers`).
+    #[cfg(target_os = "macos")]
+    closed_with_layers: Vec<WindowId>,
 }
 
 // TODO - Merge into MasonryState?
@@ -532,6 +542,8 @@ impl MasonryState {
             exit: false,
             new_windows,
             need_first_frame: Vec::new(),
+            #[cfg(target_os = "macos")]
+            closed_with_layers: Vec::new(),
         }
     }
 
@@ -716,6 +728,10 @@ impl MasonryState {
             .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"));
         self.surfaces.remove(&window_id);
         let window = self.windows.remove(&window_id).unwrap();
+        #[cfg(target_os = "macos")]
+        if !window.native_layers.is_empty() {
+            self.closed_with_layers.push(window.id);
+        }
 
         // HACK: When we exit, on some systems (known to happen with Wayland on KDE),
         // the IME state gets preserved until the app next opens. We work around this by force-deleting
@@ -837,18 +853,41 @@ impl MasonryState {
         }
 
         let (visual_layers, tree_update) = window.render_root.redraw();
-        let overlays: Vec<_> = visual_layers
-            .overlay_layers()
-            .map(|layer| {
-                let VisualLayerKind::Scene(scene) = &layer.kind else {
-                    unreachable!("overlay_layers only returns scene layers");
-                };
-                ImagingLayer {
-                    scene,
-                    transform: layer.transform,
-                }
+        // Ferment patch: `External` placeholders become transparent holes in
+        // painter order; their native layers sit under the window's layer.
+        // An overlay (the app gives its content) keeps the window's pixels;
+        // its layer sits over the window's.
+        let sources: HashMap<_, _> = visual_layers
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer.kind, VisualLayerKind::External { .. }))
+            .filter_map(|layer| {
+                app_driver
+                    .external_overlay(window.id, layer.widget_id)
+                    .map(|source| (layer.widget_id, source))
             })
             .collect();
+        let above = |widget| sources.contains_key(&widget);
+        let holes = crate::external_layers::holes(&visual_layers.layers, &above);
+        let overlays = crate::external_layers::overlays(&visual_layers.layers, &holes);
+        #[cfg(target_os = "macos")]
+        if let Some(window_layer) = RenderContext::window_layer(surface) {
+            let placeholders = crate::external_layers::placeholders(&visual_layers.layers, &above);
+            let occluders = if sources.is_empty() {
+                Vec::new()
+            } else {
+                window.render_root.upper_layer_bounds()
+            };
+            if let Some(layers) = window.native_layers.sync(
+                &window_layer,
+                &placeholders,
+                &sources,
+                occluders,
+                window.handle.scale_factor(),
+            ) {
+                app_driver.on_external_layers(window.id, &layers);
+            }
+        }
         let size = window.render_root.size();
         let root_layer = visual_layers
             .root_layer()
@@ -1163,6 +1202,17 @@ impl MasonryState {
         }
     }
 
+    /// Ferment patch: each window closed while it showed native layers reports
+    /// an empty list once, so the host stops presenting into them.
+    fn report_closed_layers(&mut self, app_driver: &mut dyn AppDriver) {
+        #[cfg(target_os = "macos")]
+        for window in std::mem::take(&mut self.closed_with_layers) {
+            app_driver.on_external_layers(window, &[]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = app_driver;
+    }
+
     // --- MARK: DEVICE_EVENT
     /// Delegate method for [`ApplicationHandler::device_event()`].
     pub fn handle_device_event(
@@ -1235,6 +1285,15 @@ impl MasonryState {
     /// Call after choosing the host's control flow: pending GPU completions may
     /// shorten its sleep, never postpone an earlier application deadline.
     pub fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Ferment patch: overlay lines follow their sources between frames,
+        // without a window redraw; layers learn their screen's EDR headroom.
+        #[cfg(target_os = "macos")]
+        for window in self.windows.values_mut() {
+            window
+                .native_layers
+                .refresh_overlays(window.handle.scale_factor());
+            window.native_layers.refresh_headroom(false);
+        }
         if !self.async_presentation {
             return;
         }
@@ -1428,6 +1487,7 @@ impl MasonryState {
             let window = self.windows.get(&handle_id).unwrap();
             window.handle.request_redraw();
         }
+        self.report_closed_layers(app_driver);
     }
 
     fn handle_id(&self, window_id: WindowId) -> HandleId {

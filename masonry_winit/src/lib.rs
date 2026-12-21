@@ -88,9 +88,11 @@
 mod app_driver;
 mod convert_winit_event;
 mod event_loop_runner;
+pub mod external_layers;
 mod vello_util;
 pub use vello_util::choose_card;
 
+pub use masonry_imaging;
 pub use winit;
 
 /// Types needed for running a Masonry app.
