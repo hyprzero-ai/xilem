@@ -9,9 +9,9 @@ use tracing::{Span, trace_span};
 
 use crate::core::keyboard::{Key, KeyState, NamedKey};
 use crate::core::{
-    AccessCtx, AccessEvent, AllowRawMut, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NoAction,
-    PaintCtx, PointerButtonEvent, PointerEvent, PointerUpdate, PropertiesMut, PropertiesRef,
-    Property, RegisterCtx, TextEvent, UpdateCtx, UsesProperty, Widget, WidgetId, WidgetMut,
+    AccessCtx, AccessEvent, AllowRawMut, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx,
+    PointerButtonEvent, PointerEvent, PointerUpdate, PropertiesMut, PropertiesRef, Property,
+    RegisterCtx, TextEvent, Update, UpdateCtx, UsesProperty, Widget, WidgetId, WidgetMut,
 };
 use crate::imaging::{Composite, GroupRef, Painter};
 use crate::kurbo::{Axis, Point, Rect, Size, Stroke};
@@ -19,6 +19,39 @@ use crate::layout::{AsUnit, LenReq, Length};
 use crate::properties::Collapsible;
 use crate::theme;
 use crate::widgets::AnimatedF32;
+
+/// Opt-in borderless appearance. Dimensions are logical pixels; the wider
+/// hit target is independent of the visible ink. Ordinary bars remain unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollBarStyle {
+    pub thumb_width: f64,
+    pub hit_width: f64,
+    pub min_length: f64,
+    pub color: crate::peniko::Color,
+    pub hover_color: crate::peniko::Color,
+    pub active_color: crate::peniko::Color,
+}
+
+/// Styled external bars announce hover/capture/focus changes to their presenter.
+/// Ordinary (unstyled) Portal bars do not emit this action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollBarInteraction(pub bool);
+
+impl ScrollBarStyle {
+    fn validated(mut self) -> Self {
+        let finite = |value: f64, fallback: f64| {
+            if value.is_finite() {
+                value.clamp(1., 256.)
+            } else {
+                fallback
+            }
+        };
+        self.thumb_width = finite(self.thumb_width, 4.);
+        self.hit_width = finite(self.hit_width, 12.).max(self.thumb_width);
+        self.min_length = finite(self.min_length, 24.);
+        self
+    }
+}
 
 // TODO
 // - Rename cursor to oval/rect/bar/grabber/grabbybar
@@ -50,6 +83,9 @@ pub struct ScrollBar {
     pub(crate) content_size: f64,
     pub(crate) opacity: AnimatedF32,
     grab_anchor: Option<f64>,
+    style: Option<ScrollBarStyle>,
+    presentation_opacity: f32,
+    interacting: bool,
 }
 
 // --- MARK: BUILDERS
@@ -67,7 +103,22 @@ impl ScrollBar {
             content_size,
             opacity: AnimatedF32::stable(1.),
             grab_anchor: None,
+            style: None,
+            presentation_opacity: 1.,
+            interacting: false,
         }
+    }
+
+    /// Uses a borderless thumb without changing native drag/keyboard/AX behavior.
+    pub fn with_style(mut self, style: ScrollBarStyle) -> Self {
+        self.style = Some(style.validated());
+        self
+    }
+
+    /// Initial presentation alpha, independent of the legacy collapse animation.
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.set_presentation_opacity(opacity);
+        self
     }
 }
 
@@ -78,6 +129,43 @@ impl ScrollBar {
     /// Values range from 0.0 (beginning) to 1.0 (end).
     pub fn cursor_progress(&self) -> f64 {
         self.cursor_progress
+    }
+
+    pub fn is_interacting(&self) -> bool {
+        self.interacting
+    }
+
+    /// Consume native user movement once, for a container other than Portal.
+    pub fn take_moved(&mut self) -> Option<f64> {
+        std::mem::take(&mut self.moved).then_some(self.cursor_progress)
+    }
+
+    /// Publish accepted viewport geometry, without generating another user move.
+    /// The caller requests rendering if the return value is true.
+    pub fn set_scroll_state(&mut self, viewport: f64, content: f64, progress: f64) -> bool {
+        let finite = |n: f64| if n.is_finite() { n.max(0.) } else { 0. };
+        let next = (finite(viewport), finite(content), finite(progress).min(1.));
+        let changed = (self.portal_size, self.content_size, self.cursor_progress) != next;
+        (self.portal_size, self.content_size, self.cursor_progress) = next;
+        self.moved = false;
+        changed
+    }
+
+    /// External presentation alpha. No animation or scroll state is changed.
+    pub fn set_presentation_opacity(&mut self, opacity: f32) -> bool {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0., 1.)
+        } else {
+            0.
+        };
+        let changed = self.presentation_opacity != opacity;
+        self.presentation_opacity = opacity;
+        changed
+    }
+
+    fn min_length(&self) -> f64 {
+        self.style
+            .map_or(theme::SCROLLBAR_MIN_SIZE, |s| s.min_length)
     }
 
     /// Returns `(cursor_length, empty_space_length)`.
@@ -158,6 +246,15 @@ impl ScrollBar {
 
 // --- MARK: WIDGETMUT
 impl ScrollBar {
+    /// Change appearance in place, retaining capture, focus and thumb progress.
+    pub fn set_style(this: &mut WidgetMut<'_, Self>, style: ScrollBarStyle) {
+        let style = Some(style.validated());
+        if this.widget.style != style {
+            this.widget.style = style;
+            this.ctx.request_layout();
+            this.ctx.request_render();
+        }
+    }
     /// Updates the sizes of the widgets being represented by the scrollbar.
     /// - `portal_size`: Size of the scrolling container in the relevant axis.
     /// - `content_size`: Size of the child in the relevant axis. Usually exceeds `portal_size` in cases where the scrollbar is visible.
@@ -181,7 +278,7 @@ impl UsesProperty<Collapsible> for ScrollBar {}
 
 // --- MARK: IMPL WIDGET
 impl Widget for ScrollBar {
-    type Action = NoAction;
+    type Action = ScrollBarInteraction;
 
     fn on_pointer_event(
         &mut self,
@@ -194,7 +291,7 @@ impl Widget for ScrollBar {
                 ctx.capture_pointer();
 
                 let size = ctx.content_box().size();
-                let cursor_min_length = theme::SCROLLBAR_MIN_SIZE;
+                let cursor_min_length = self.min_length();
                 let cursor_rect = self.cursor_rect(size, cursor_min_length);
                 let mouse_pos = ctx.local_position(state.position);
                 let mut changed = false;
@@ -221,7 +318,7 @@ impl Widget for ScrollBar {
                     && let Some(grab_anchor) = self.grab_anchor
                 {
                     let size = ctx.content_box().size();
-                    let cursor_min_length = theme::SCROLLBAR_MIN_SIZE;
+                    let cursor_min_length = self.min_length();
                     let progress = self.progress_from_mouse_pos(
                         size,
                         cursor_min_length,
@@ -370,6 +467,32 @@ impl Widget for ScrollBar {
 
     fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
 
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if self.style.is_some()
+            && matches!(
+                event,
+                Update::HoveredChanged(_) | Update::ActiveChanged(_) | Update::FocusChanged(_)
+            )
+        {
+            ctx.request_paint_only();
+            // FocusChanged is delivered before the global focus target is
+            // published. Use the event's new state, not that previous target.
+            let focused = if let Update::FocusChanged(value) = event {
+                *value
+            } else {
+                ctx.is_focus_target()
+            };
+            let interacting = ctx.is_hovered() || ctx.is_active() || focused;
+            if self.interacting != interacting {
+                self.interacting = interacting;
+                ctx.submit_action::<ScrollBarInteraction>(ScrollBarInteraction(interacting));
+            }
+        }
+        if matches!(event, Update::ActiveChanged(false)) {
+            self.grab_anchor = None;
+        }
+    }
+
     fn property_changed(&mut self, ctx: &mut UpdateCtx<'_>, property_type: TypeId) {
         if Collapsible::matches(property_type) {
             ctx.request_paint_only();
@@ -391,6 +514,9 @@ impl Widget for ScrollBar {
                 LenReq::FitContent(space) => space,
             }
         } else {
+            if let Some(style) = self.style {
+                return style.hit_width.px();
+            }
             let scrollbar_width = theme::SCROLLBAR_WIDTH;
             let cursor_padding = theme::SCROLLBAR_PAD;
 
@@ -406,6 +532,28 @@ impl Widget for ScrollBar {
         props: &PropertiesRef<'_>,
         painter: &mut Painter<'_>,
     ) {
+        if let Some(style) = self.style {
+            let size = ctx.content_box().size();
+            let inset = (size.get_coord(self.axis.cross()) - style.thumb_width).max(0.) / 2.;
+            let (dx, dy) = self.axis.pack_xy(0., inset);
+            let rect = self
+                .cursor_rect(size, style.min_length)
+                .inset((-dx, -dy, -dx, -dy));
+            let color = if ctx.is_active() {
+                style.active_color
+            } else if ctx.is_hovered() || ctx.is_focus_target() {
+                style.hover_color
+            } else {
+                style.color
+            };
+            painter
+                .fill(
+                    rect.to_rounded_rect(style.thumb_width / 2.),
+                    color.multiply_alpha(self.presentation_opacity),
+                )
+                .draw();
+            return;
+        }
         let cache = ctx.property_cache();
         let collapsible = props.get::<Collapsible>(cache).0;
 
