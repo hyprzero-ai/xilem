@@ -14,6 +14,36 @@ use winit::event_loop::ActiveEventLoop;
 use crate::app::MasonryState;
 use crate::event_loop_runner::{NewWindow, Window};
 
+/// Failure to create an immediately usable native window.
+#[derive(Debug)]
+pub enum WindowCreationError {
+    /// An existing or queued window already owns this id.
+    DuplicateId(WindowId),
+    /// Creation must be requested again after the application resumes.
+    Suspended,
+    /// The platform refused to allocate a window.
+    Os(winit::error::OsError),
+}
+impl std::fmt::Display for WindowCreationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateId(id) => write!(f, "Window {id:?} already exists"),
+            Self::Suspended => {
+                f.write_str("Cannot create a window while the application is suspended")
+            }
+            Self::Os(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+impl std::error::Error for WindowCreationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Os(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// A unique and persistent identifier for a window.
 ///
 /// [`MasonryState`] internally maps these to winit window ids ([`winit::window::WindowId`]).
@@ -157,6 +187,15 @@ impl DriverCtx<'_> {
     /// Panics if the window id is already used by another window.
     pub fn create_window(&mut self, new_window: NewWindow) {
         self.state.create_window(self.event_loop, new_window);
+    }
+
+    /// Creates an immediately usable window, reporting platform/allocation errors.
+    ///
+    /// An error leaves the window registry unchanged. Unlike [`Self::create_window`],
+    /// this does not queue creation while suspended: the caller retains ownership
+    /// of retry policy and must request it again after resume.
+    pub fn try_create_window(&mut self, new_window: NewWindow) -> Result<(), WindowCreationError> {
+        self.state.try_create_window(self.event_loop, new_window)
     }
 
     /// Closes the given window.

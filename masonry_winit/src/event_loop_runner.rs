@@ -35,7 +35,7 @@ use crate::app::{
     AppDriver, DriverCtx, WgpuContext, WgpuLimits, masonry_resize_direction_to_winit,
     winit_ime_to_masonry,
 };
-use crate::app_driver::WindowId;
+use crate::app_driver::{WindowCreationError, WindowId};
 use crate::vello_util::{RenderContext, RenderSurface};
 
 /// The custom event type that we inject into winit's [`EventLoop`](winit::event_loop::EventLoop).
@@ -537,6 +537,27 @@ impl MasonryState {
             return;
         }
 
+        self.try_create_window(event_loop, new_window)
+            .expect("native window creation failed");
+    }
+
+    pub(crate) fn try_create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        new_window: NewWindow,
+    ) -> Result<(), WindowCreationError> {
+        if self.window_id_to_handle_id.contains_key(&new_window.id)
+            || self
+                .new_windows
+                .iter()
+                .any(|window| window.id == new_window.id)
+        {
+            return Err(WindowCreationError::DuplicateId(new_window.id));
+        }
+        if self.is_suspended {
+            return Err(WindowCreationError::Suspended);
+        }
+
         // TODO: move this check to modification of base_color once winit exposes window transparency state
         if !new_window.attributes.transparent && new_window.base_color.components[3] != 1. {
             tracing::warn!(
@@ -551,7 +572,7 @@ impl MasonryState {
         // render the first frame before showing it to avoid flashing.
         let handle = event_loop
             .create_window(new_window.attributes.with_visible(false))
-            .unwrap();
+            .map_err(WindowCreationError::Os)?;
         if visible {
             // We defer the rendering of the first frame to the handle_signals method because
             // we want to handle any signals caused by the initial layout before we render.
@@ -586,6 +607,7 @@ impl MasonryState {
         tracing::debug!(window_id = window.id.trace(), handle=?handle_id, "creating window");
         self.window_id_to_handle_id.insert(window.id, handle_id);
         self.windows.insert(handle_id, window);
+        Ok(())
     }
 
     pub(crate) fn close_window(&mut self, window_id: WindowId) {
