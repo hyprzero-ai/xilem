@@ -3,6 +3,7 @@
 
 use std::any::TypeId;
 use std::mem::Discriminant;
+use std::ops::Range;
 
 use accesskit::{Node, Role};
 use include_doc_path::include_doc_path;
@@ -18,6 +19,7 @@ use crate::imaging::Painter;
 use crate::kurbo::{Affine, Axis, Point, Size};
 use crate::layout::{AsUnit, LenReq, Length};
 use crate::parley::{FontContext, Layout, LayoutAccessibility, LayoutContext};
+use crate::peniko::{Brush, Color};
 use crate::properties::{ContentColor, LineBreaking};
 use crate::theme::default_text_styles;
 use crate::util::debug_panic;
@@ -50,6 +52,9 @@ pub struct Label {
 
     text: ArcStr,
     styles: StyleSet,
+    brush_spans: Vec<(Range<usize>, Brush)>,
+    // Index zero follows ContentColor; later entries color ranges in the same layout.
+    brushes: SmallVec<[Brush; 1]>,
     text_alignment: TextAlign,
 
     /// Whether to hint whilst drawing the text.
@@ -187,6 +192,8 @@ impl Label {
             active_layout: usize::MAX,
             text: text.into(),
             styles,
+            brush_spans: Vec::new(),
+            brushes: smallvec::smallvec![Color::TRANSPARENT.into()],
             text_alignment: TextAlign::Start,
             hint: true,
             accessibility_hidden: false,
@@ -202,6 +209,14 @@ impl Label {
     /// To set a style property on an active label, use [`insert_style`](Self::insert_style).
     pub fn with_style(mut self, property: impl Into<StyleProperty>) -> Self {
         self.insert_style_inner(property.into());
+        self
+    }
+
+    /// Color-only UTF-8 byte ranges, using the same layout as unstyled text.
+    /// Invalid or empty ranges are ignored; later ranges win on overlap.
+    /// Uncovered text follows [`ContentColor`].
+    pub fn with_brush_spans(mut self, spans: Vec<(Range<usize>, Brush)>) -> Self {
+        self.replace_brush_spans(spans);
         self
     }
 
@@ -277,6 +292,18 @@ impl Label {
 // --- MARK: WIDGETMUT
 impl Label {
     // Note: These docs are lazy, but also have a decreased likelihood of going out of date.
+    /// Updates the ranges from [`with_brush_spans`](Self::with_brush_spans).
+    /// Changing only their brushes preserves cached text layouts.
+    pub fn set_brush_spans(this: &mut WidgetMut<'_, Self>, spans: Vec<(Range<usize>, Brush)>) {
+        if this.widget.brush_spans == spans {
+            return;
+        }
+        if this.widget.replace_brush_spans(spans) {
+            this.ctx.request_layout();
+        }
+        this.ctx.request_render();
+    }
+
     /// The runtime equivalent of [`with_style`](Self::with_style).
     ///
     /// Setting [`StyleProperty::Brush`](crate::parley::StyleProperty::Brush) is not supported.
@@ -356,6 +383,21 @@ impl Label {
         self.active_layout = usize::MAX;
     }
 
+    fn replace_brush_spans(&mut self, spans: Vec<(Range<usize>, Brush)>) -> bool {
+        let ranges_changed = !self
+            .brush_spans
+            .iter()
+            .map(|s| &s.0)
+            .eq(spans.iter().map(|s| &s.0));
+        self.brushes.truncate(1);
+        self.brushes.extend(spans.iter().map(|s| s.1.clone()));
+        self.brush_spans = spans;
+        if ranges_changed {
+            self.clear_cache();
+        }
+        ranges_changed
+    }
+
     /// Total number of text layouts to cache.
     ///
     /// Must be at least `2`, to allow for one active layout and one speculative one.
@@ -424,6 +466,11 @@ impl Label {
         let mut builder = layout_ctx.ranged_builder(font_ctx, &self.text, 1.0, true);
         for prop in self.styles.inner().values() {
             builder.push_default(prop.to_owned());
+        }
+        for (index, (range, _)) in self.brush_spans.iter().enumerate() {
+            if !range.is_empty() && self.text.get(range.clone()).is_some() {
+                builder.push(StyleProperty::Brush(BrushIndex(index + 1)), range.clone());
+            }
         }
         builder.build_into(&mut layout.layout, &self.text);
 
@@ -612,11 +659,12 @@ impl Widget for Label {
 
         let layout = &self.layouts[self.active_layout];
 
+        self.brushes[0] = text_color.color.into();
         render_text(
             painter,
             Affine::IDENTITY,
             &layout.layout,
-            &[text_color.color.into()],
+            &self.brushes,
             self.hint,
         );
     }
@@ -643,6 +691,7 @@ impl Widget for Label {
 
         let layout = &self.layouts[self.active_layout];
 
+        self.brushes[0] = text_color.color.into();
         self.accessibility.build_nodes(
             self.text.as_ref(),
             &layout.layout,
@@ -651,7 +700,7 @@ impl Widget for Label {
             AccessCtx::next_node_id,
             text_origin_in_border_box_space.x,
             text_origin_in_border_box_space.y,
-            |node, style| set_accesskit_brush_properties(node, style, &[text_color.color.into()]),
+            |node, style| set_accesskit_brush_properties(node, style, &self.brushes),
         );
     }
 
