@@ -9,8 +9,8 @@ use tracing::{Span, trace_span};
 use crate::core::{
     AccessCtx, AccessEvent, ChildrenIds, ComposeCtx, EventCtx, FromDynWidget, LayoutCtx,
     MeasureCtx, NewWidget, PaintCtx, PointerEvent, PointerScrollEvent, PropertiesMut,
-    PropertiesRef, Property, RegisterCtx, TextEvent, Update, UpdateCtx, UsesProperty, Widget,
-    WidgetId, WidgetMut, WidgetPod,
+    PropertiesRef, Property, RegisterCtx, ScrollDelta, TextEvent, Update, UpdateCtx, UsesProperty,
+    Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use crate::dpi::{LogicalPosition, PhysicalPosition};
 use crate::imaging::Painter;
@@ -65,6 +65,7 @@ pub struct Portal<W: Widget + ?Sized> {
     constrain_horizontal: bool,
     constrain_vertical: bool,
     must_fill: bool,
+    show_scrollbars: bool,
     scrollbar_horizontal: WidgetPod<ScrollBar>,
     scrollbar_horizontal_visible: bool,
     scrollbar_vertical: WidgetPod<ScrollBar>,
@@ -86,6 +87,7 @@ impl<W: Widget + ?Sized> Portal<W> {
             constrain_horizontal: false,
             constrain_vertical: false,
             must_fill: false,
+            show_scrollbars: true,
             // TODO - remove (TODO: why?)
             scrollbar_horizontal: WidgetPod::new(ScrollBar::new(Axis::Horizontal, 0.0, 0.0)),
             scrollbar_horizontal_visible: false,
@@ -152,6 +154,13 @@ impl<W: Widget + ?Sized> Portal<W> {
     /// If `true`, the child size is guaranteed to be at least the size of the portal.
     pub fn content_must_fill(mut self, must_fill: bool) -> Self {
         self.must_fill = must_fill;
+        self
+    }
+
+    /// Opt out of the built-in bars when an outer container supplies them.
+    /// Scrolling, clipping, keyboard/accessibility and viewport ownership stay here.
+    pub fn with_scrollbars(mut self, show: bool) -> Self {
+        self.show_scrollbars = show;
         self
     }
 }
@@ -294,6 +303,44 @@ impl<W: Widget + ?Sized> Portal<W> {
     /// Returns the scrolling "position" of the container.
     pub fn get_viewport_pos(&self) -> Point {
         self.viewport_pos
+    }
+
+    /// Laid-out content extent for an external scrollbar presenter.
+    pub fn content_size(&self) -> Size {
+        self.content_size
+    }
+
+    /// Resolve a wheel event using this Portal's native units and bounds.
+    /// External scrollbar siblings use the same calculation, then publish the
+    /// target through `set_viewport_pos`; no duplicate wheel engine is needed.
+    pub fn scroll_target(
+        &self,
+        delta: ScrollDelta,
+        scale_factor: f64,
+        portal_size: Size,
+    ) -> Option<Point> {
+        let line_px = PhysicalPosition {
+            x: 120. * scale_factor,
+            y: 120. * scale_factor,
+        };
+        let page_px = PhysicalPosition {
+            x: portal_size.width * scale_factor,
+            y: portal_size.height * scale_factor,
+        };
+        let LogicalPosition { x, y } = delta
+            .to_pixel_delta(line_px, page_px)
+            .to_logical::<f64>(scale_factor);
+        let range = (self.content_size - portal_size).max(Size::ZERO);
+        let target = Point::new(
+            (self.viewport_pos.x - if self.constrain_horizontal { 0. } else { x })
+                .clamp(0., range.width),
+            (self.viewport_pos.y - if self.constrain_vertical { 0. } else { y })
+                .clamp(0., range.height),
+        );
+        (target.x.is_finite()
+            && target.y.is_finite()
+            && (target - self.viewport_pos).hypot2() > 1e-12)
+            .then_some(target)
     }
 
     // TODO - rename
@@ -476,28 +523,14 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
 
         match *event {
             PointerEvent::Scroll(PointerScrollEvent { delta, .. }) => {
-                let scale_factor = ctx.scale_factor();
-                let line_px = PhysicalPosition {
-                    x: 120.0 * scale_factor,
-                    y: 120.0 * scale_factor,
-                };
-                let page_px = PhysicalPosition {
-                    x: portal_size.width * scale_factor,
-                    y: portal_size.height * scale_factor,
-                };
-                let delta_px = delta.to_pixel_delta(line_px, page_px);
-                let LogicalPosition { x, y } = delta_px.to_logical::<f64>(scale_factor);
-                let mut delta = -Vec2 { x, y };
-
-                // Ignore scroll deltas in directions that are constrained
-                if self.constrain_horizontal {
-                    delta.x = 0.;
-                }
-                if self.constrain_vertical {
-                    delta.y = 0.;
-                }
-
-                if self.pan_viewport_by_event_ctx(ctx, portal_size, content_size, delta) {
+                if let Some(target) = self.scroll_target(delta, ctx.scale_factor(), portal_size)
+                    && self.pan_viewport_by_event_ctx(
+                        ctx,
+                        portal_size,
+                        content_size,
+                        target - self.viewport_pos,
+                    )
+                {
                     ctx.set_handled();
                 };
             }
@@ -831,9 +864,9 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Portal<W> {
         ctx.place_child(&mut self.child, Point::ZERO);
 
         self.scrollbar_horizontal_visible =
-            !self.constrain_horizontal && size.width < content_size.width;
+            self.show_scrollbars && !self.constrain_horizontal && size.width < content_size.width;
         self.scrollbar_vertical_visible =
-            !self.constrain_vertical && size.height < content_size.height;
+            self.show_scrollbars && !self.constrain_vertical && size.height < content_size.height;
 
         ctx.set_stashed(
             &mut self.scrollbar_horizontal,
