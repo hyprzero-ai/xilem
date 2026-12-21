@@ -608,6 +608,22 @@ impl MasonryState {
         self.handle_signals(event_loop, app_driver);
     }
 
+    /// Open the first window after all previous roots were closed. Keep the
+    /// device, renderer and event routing owned by this application instance.
+    pub fn reopen(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: NewWindow,
+        driver: &mut dyn AppDriver,
+    ) {
+        debug_assert!(self.windows.is_empty());
+        self.create_window(event_loop, window);
+        if !self.is_suspended {
+            driver.on_start(self);
+            self.handle_signals(event_loop, driver);
+        }
+    }
+
     // --- MARK: SUSPENDED
     /// Delegate method for [`ApplicationHandler::suspended()`].
     pub fn handle_suspended(&mut self, _event_loop: &ActiveEventLoop) {
