@@ -63,6 +63,20 @@ pub(crate) fn mutate_widget<R>(
     result
 }
 
+/// Runs the setup callbacks queued with `UpdateCtx::setup_self_later`: after
+/// the update passes of a rewrite round, before its layout pass (hyprzero
+/// issue 135).
+pub(crate) fn run_setup_pass(root: &mut RenderRoot) {
+    let _span = info_span!("setup").entered();
+    let callbacks = std::mem::take(&mut root.global_state.setup_callbacks);
+    for callback in callbacks {
+        if !root.widget_arena.has(callback.id) {
+            continue;
+        }
+        mutate_widget(root, callback.id, callback.callback);
+    }
+}
+
 /// Apply any deferred mutations (created using `...Ctx::mutate_later`)
 ///
 /// See the [passes documentation](crate::doc::pass_system#the-mutate-pass).

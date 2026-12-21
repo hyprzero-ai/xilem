@@ -523,9 +523,10 @@ impl_context_method!(MutateCtx<'_>, ActionCtx<'_>, EventCtx<'_>, {
         if ids.is_empty() {
             return;
         }
-        let current = self.global_state.focused_widget.and_then(|id| {
-            ids.iter().position(|candidate| *candidate == id)
-        });
+        let current = self
+            .global_state
+            .focused_widget
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id));
         let next = match current {
             Some(index) if forward => (index + 1) % ids.len(),
             Some(index) => (index + ids.len() - 1) % ids.len(),
@@ -2154,6 +2155,24 @@ impl_context_method!(
 );
 
 impl UpdateCtx<'_> {
+    /// Queues a setup that needs no layout result: a callback with a
+    /// [`WidgetMut`] for this widget that runs after the update passes of this
+    /// rewrite round, before its layout pass.
+    ///
+    /// Queued on [`WidgetAdded`](crate::core::Update::WidgetAdded), it is the
+    /// widget's first setup and runs before its first layout. Queued after this
+    /// round's layout (a hover, focus or disabled change found by a later
+    /// pass), it runs in the next round's setup step.
+    /// [`mutate_self_later`](Self::mutate_self_later) always waits for the next
+    /// round's mutate pass.
+    pub fn setup_self_later(&mut self, f: impl FnOnce(WidgetMut<'_, dyn Widget>) + Send + 'static) {
+        let callback = MutateCallback {
+            id: self.widget_state.id,
+            callback: Box::new(f),
+        };
+        self.global_state.setup_callbacks.push(callback);
+    }
+
     /// Returns the nearest ancestor of this widget that is of type `W`, along with its `WidgetId`.
     ///
     /// This should only be called during [`WidgetAdded`](crate::core::Update::WidgetAdded).

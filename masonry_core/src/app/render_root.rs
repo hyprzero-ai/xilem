@@ -32,7 +32,7 @@ use crate::passes::event::{
     run_on_access_event_pass, run_on_pointer_event_pass, run_on_text_event_pass,
 };
 use crate::passes::layout::run_layout_pass;
-use crate::passes::mutate::{mutate_widget, run_mutate_pass};
+use crate::passes::mutate::{mutate_widget, run_mutate_pass, run_setup_pass};
 use crate::passes::paint::run_paint_pass;
 use crate::passes::update::{
     run_update_disabled_pass, run_update_focus_pass, run_update_focusable_pass,
@@ -136,6 +136,10 @@ pub(crate) struct RenderRootState {
 
     /// List of callbacks that will run in the next `mutate` pass.
     pub(crate) mutate_callbacks: Vec<MutateCallback>,
+
+    /// First-setup callbacks: they run after this round's update passes,
+    /// before its layout pass (see `UpdateCtx::setup_self_later`).
+    pub(crate) setup_callbacks: Vec<MutateCallback>,
 
     /// List of actions that will be handled in the next `action` pass.
     pub(crate) actions: Vec<(ErasedAction, WidgetId)>,
@@ -363,6 +367,7 @@ impl RenderRoot {
                 },
                 text_layout_context: LayoutContext::new(),
                 mutate_callbacks: Vec::new(),
+                setup_callbacks: Vec::new(),
                 actions: Vec::new(),
                 is_ime_active: false,
                 last_sent_ime_area: INVALID_IME_AREA,
@@ -855,6 +860,9 @@ impl RenderRoot {
     /// See the [passes documentation](crate::doc::pass_system) for details.
     pub(crate) fn run_rewrite_passes(&mut self) {
         const REWRITE_PASSES_MAX: usize = 4;
+        // A setup can add widgets whose own setup is queued by the update
+        // passes that follow it; drain those before layout too, up to a bound.
+        const SETUP_PASSES_MAX: usize = 4;
 
         for _ in 0..REWRITE_PASSES_MAX {
             // Note: this code doesn't do any short-circuiting, because each pass is
@@ -868,6 +876,21 @@ impl RenderRoot {
             run_update_stashed_pass(self);
             run_update_focusable_pass(self);
             run_update_focus_pass(self);
+            // A widget's first setup, queued on `WidgetAdded`, runs before
+            // the first layout in the same round, not one round later: each
+            // round of deferred setup counts against REWRITE_PASSES_MAX
+            // (hyprzero issue 135).
+            for _ in 0..SETUP_PASSES_MAX {
+                if self.global_state.setup_callbacks.is_empty() {
+                    break;
+                }
+                run_setup_pass(self);
+                run_update_widget_tree_pass(self);
+                run_update_disabled_pass(self);
+                run_update_stashed_pass(self);
+                run_update_focusable_pass(self);
+                run_update_focus_pass(self);
+            }
             run_layout_pass(self);
             run_update_scroll_pass(self);
             run_compose_pass(self);
@@ -1180,6 +1203,7 @@ impl RenderRootState {
         self.needs_pointer_pass
             || self.focused_widget != self.next_focused_widget
             || !self.mutate_callbacks.is_empty()
+            || !self.setup_callbacks.is_empty()
             || !self.actions.is_empty()
     }
 }
