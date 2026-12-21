@@ -646,6 +646,7 @@ impl MasonryState {
 
             // The window might have been resized, make sure the surface dimensions match.
             if surface.config.width != size.width || surface.config.height != size.height {
+                let _span = tracing::info_span!("Resizing surface").entered();
                 self.render_cx
                     .resize_surface(surface, size.width, size.height);
             }
@@ -725,6 +726,7 @@ impl MasonryState {
         #[cfg(feature = "tracy")]
         drop(self.frame.take());
         if let Some(tree_update) = tree_update {
+            let _span = tracing::info_span!("Updating accessibility tree").entered();
             window.accesskit_adapter.update_if_active(|| tree_update);
         }
     }
@@ -740,8 +742,11 @@ impl MasonryState {
         let dev_id = surface.dev_id;
         let device = &render_cx.devices[dev_id].device;
         let queue = &render_cx.devices[dev_id].queue;
-        let Some(surface_texture) = Self::acquire_surface_texture(surface, window, render_cx)
-        else {
+        let acquired = {
+            let _span = tracing::info_span!("Acquiring surface texture").entered();
+            Self::acquire_surface_texture(surface, window, render_cx)
+        };
+        let Some(surface_texture) = acquired else {
             return;
         };
 
