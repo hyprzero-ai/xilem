@@ -872,7 +872,17 @@ impl MasonryState {
         let overlays = crate::external_layers::overlays(&visual_layers.layers, &holes);
         #[cfg(target_os = "macos")]
         if let Some(window_layer) = RenderContext::window_layer(surface) {
-            let placeholders = crate::external_layers::placeholders(&visual_layers.layers, &above);
+            let mut placeholders =
+                crate::external_layers::placeholders(&visual_layers.layers, &above);
+            // In-window dialogs can make the editor inert without adding a
+            // RenderRoot layer. Suppress its native overlay in that case.
+            placeholders.retain(|layer| {
+                !layer.above
+                    || window
+                        .render_root
+                        .get_widget(layer.widget_id)
+                        .is_some_and(|widget| !widget.ctx().is_inert())
+            });
             let occluders = if sources.is_empty() {
                 Vec::new()
             } else {
