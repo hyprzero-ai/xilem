@@ -744,6 +744,14 @@ impl MasonryState {
             .window_id_to_handle_id
             .remove(&window_id)
             .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"));
+        // Ferment patch (#186): on Windows, dropping the winit window only posts its destroy
+        // message, and after a quit the event loop ends before it handles that message. Hide
+        // the window before its surface goes, so that it is never on screen without content
+        // (Windows shows such a window white).
+        #[cfg(target_os = "windows")]
+        if let Some(window) = self.windows.get(&window_id) {
+            window.handle.set_visible(false);
+        }
         self.surfaces.remove(&window_id);
         let window = self.windows.remove(&window_id).unwrap();
         #[cfg(target_os = "macos")]
