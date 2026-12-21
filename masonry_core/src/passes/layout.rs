@@ -517,12 +517,16 @@ fn clear_layout_flags(node: ArenaMut<'_, WidgetArenaNode>) {
 
 // --- MARK: PLACE WIDGET
 /// Places the child at `origin` in its parent's border-box coordinate space.
-pub(crate) fn place_widget(child_state: &mut WidgetState, origin: Point) {
+pub(crate) fn place_widget(child_state: &mut WidgetState, origin: Point, scale_factor: f64) {
     let end_point = origin + child_state.layout_border_box_size.to_vec2();
-    // TODO - Account for display scale in pixel snapping
-    // See https://github.com/linebender/xilem/issues/1264
-    let origin = origin.round();
-    let end_point = end_point.round();
+    // Snap to physical edges, not whole logical pixels. At 2x, half-logical
+    // coordinates are exact pixels; fractional display scales work likewise.
+    let align = |point: Point| Point::new(
+        (point.x * scale_factor).round() / scale_factor,
+        (point.y * scale_factor).round() / scale_factor,
+    );
+    let origin = align(origin);
+    let end_point = align(end_point);
 
     // TODO - We may want to invalidate in other cases as well
     if origin != child_state.origin {
@@ -570,7 +574,7 @@ pub(crate) fn run_layout_pass(root: &mut RenderRoot) {
         root_node.reborrow_mut(),
         root_node_size,
     );
-    place_widget(&mut root_node.item.state, Point::ORIGIN);
+    place_widget(&mut root_node.item.state, Point::ORIGIN, root.global_state.scale_factor);
 
     if let WindowSizePolicy::Content = root.global_state.size_policy {
         // We use the aligned border-box size, which means that transforms won't affect window size.

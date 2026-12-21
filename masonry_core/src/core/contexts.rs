@@ -593,6 +593,12 @@ impl AccessCtx<'_> {
 
 // --- MARK: COMPUTE LENGTH
 impl_context_method!(MeasureCtx<'_>, LayoutCtx<'_>, {
+    /// Returns the owning window's DPI scale for resolving physical lengths
+    /// before layout. Rescale invalidates every widget's measurement cache.
+    pub fn scale_factor(&self) -> f64 {
+        self.global_state.scale_factor
+    }
+
     /// Computes the `child`'s preferred border-box [`Length`] on the given `axis`.
     ///
     /// Container widgets usually call this method as part of their [`measure`] logic,
@@ -888,9 +894,10 @@ impl LayoutCtx<'_> {
         // Convert child's origin from this widget's content-box space to border-box space.
         let translation = self.widget_state.border_box_translation();
         let child_origin = origin + translation;
+        let scale_factor = self.global_state.scale_factor;
         let child_state = self.get_child_state_mut(child);
 
-        place_widget(child_state, child_origin);
+        place_widget(child_state, child_origin, scale_factor);
     }
 
     /// Sets explicit paint [`Insets`] for this widget.

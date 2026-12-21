@@ -510,7 +510,26 @@ impl RenderRoot {
     pub fn handle_window_event(&mut self, event: WindowEvent) -> Handled {
         match event {
             WindowEvent::Rescale(scale_factor) => {
+                if !scale_factor.is_finite() || scale_factor <= 0. {
+                    return Handled::No;
+                }
+                if self.global_state.scale_factor == scale_factor {
+                    return Handled::Yes;
+                }
                 self.global_state.scale_factor = scale_factor;
+                // Physical lengths and pixel alignment depend on this value.
+                // Paint-only invalidation leaves stale hit/AX/layout geometry.
+                fn invalidate(node: ArenaMut<'_, WidgetArenaNode>) {
+                    let children = node.children;
+                    let widget = &mut *node.item.widget;
+                    let state = &mut node.item.state;
+                    state.request_layout = true;
+                    state.set_needs_layout(true);
+                    let id = state.id;
+                    recurse_on_children(id, widget, children, invalidate);
+                }
+                invalidate(self.widget_arena.get_node_mut(self.root_id()));
+                self.run_rewrite_passes();
                 self.request_render_all();
                 Handled::Yes
             }
