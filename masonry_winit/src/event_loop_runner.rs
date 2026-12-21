@@ -1161,7 +1161,10 @@ impl MasonryState {
             WinitWindowEvent::Occluded(occluded) => {
                 window.gpu_frames.occluded = occluded;
                 window.frame_pace = FramePace::default();
-                if !occluded && window.gpu_frames.deferred {
+                // A hidden window may have completed layout and paint without
+                // obtaining a drawable. Retry on exposure even when the GPU
+                // queue had capacity and no further widget changes are due.
+                if !occluded && (window.shown.is_none() || window.gpu_frames.deferred) {
                     window.handle.request_redraw();
                 }
             }
