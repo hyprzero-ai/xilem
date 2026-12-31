@@ -609,12 +609,19 @@ impl RenderRoot {
             warn!("Received ActionRequest with id 0. This shouldn't be possible.");
             return;
         };
+        let id = WidgetId(id);
+        // Ferment patch: an assistive technology acts on the last tree it was
+        // given, and the widget can have left the window since then.
+        if !self.has_widget(id) {
+            debug!("Received ActionRequest for widget {id}, which is gone.");
+            return;
+        }
         let event = AccessEvent {
             action: event.action,
             data: event.data,
         };
 
-        run_on_access_event_pass(self, &event, WidgetId(id));
+        run_on_access_event_pass(self, &event, id);
         self.run_rewrite_passes();
     }
 

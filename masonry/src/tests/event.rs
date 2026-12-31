@@ -708,6 +708,30 @@ fn accessibility_focus() {
     assert_eq!(harness.focused_widget_id(), None);
 }
 
+/// Ferment patch: an assistive technology acts on the last tree it was given.
+#[test]
+fn access_event_for_a_widget_that_is_gone() {
+    let gone = NewWidget::new(Button::with_text("")).id();
+    let button = NewWidget::new(Button::with_text(""));
+    let mut harness = TestHarness::create(test_property_set(), button);
+
+    for action in [
+        accesskit::Action::Click,
+        accesskit::Action::Focus,
+        accesskit::Action::ScrollIntoView,
+    ] {
+        harness.process_access_event(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: gone.into(),
+            data: None,
+        });
+    }
+
+    assert_eq!(harness.focused_widget_id(), None);
+    assert!(harness.pop_action_erased().is_none());
+}
+
 #[test]
 fn downcast_untyped_action() {
     let target_tag = WidgetTag::named("arbitrary_submitter");
