@@ -240,6 +240,24 @@ impl DriverCtx<'_> {
         self.state.try_create_window(self.event_loop, new_window)
     }
 
+    /// Ferment patch: gives the native window of `window_id` the widget tree,
+    /// base color and id of `new_window`. For the driver `window_id` is gone
+    /// from then on, as after [`Self::close_window`].
+    ///
+    /// The native window keeps its place and state, and its last frame until the
+    /// new content paints one. It takes the title and the smallest size of
+    /// `new_window`; on macOS and Windows it grows if it is below that size. The
+    /// other attributes are ignored, and so is `native_layers`: that stays as the
+    /// window was created.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the window cannot be found, or if the new window's id is already
+    /// in use, by `window_id` itself or by another window.
+    pub fn replace_window(&mut self, window_id: WindowId, new_window: NewWindow) {
+        self.state.replace_window(window_id, new_window);
+    }
+
     /// Closes the given window.
     ///
     /// # Panics

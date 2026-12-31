@@ -1064,6 +1064,12 @@ impl RenderRoot {
         self.global_state.access_tree_active && self.root_state().needs_accessibility
     }
 
+    /// Ferment patch: whether an assistive technology asked for this tree
+    /// ([`WindowEvent::EnableAccessTree`]).
+    pub fn access_tree_active(&self) -> bool {
+        self.global_state.access_tree_active
+    }
+
     /// Ferment patch: whether [`redraw`](Self::redraw) would now produce
     /// anything new — a widget to paint, one that moved (the compose pass marks
     /// it), or an accessibility update. False after an animation frame that

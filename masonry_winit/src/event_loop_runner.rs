@@ -16,7 +16,7 @@ use masonry_core::app::{
 };
 use masonry_core::core::keyboard::{Key, KeyState};
 use masonry_core::core::{
-    DefaultProperties, ErasedAction, NewWidget, TextEvent, Widget, WindowEvent,
+    DefaultProperties, ErasedAction, NewWidget, PointerEvent, TextEvent, Widget, WindowEvent,
 };
 use masonry_core::peniko::Color;
 use masonry_core::util::Instant;
@@ -31,7 +31,7 @@ use winit::dpi::PhysicalSize;
 use winit::error::EventLoopError;
 use winit::event::{DeviceEvent as WinitDeviceEvent, DeviceId, WindowEvent as WinitWindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, OwnedDisplayHandle};
-use winit::window::{Window as WindowHandle, WindowAttributes, WindowId as HandleId};
+use winit::window::{CursorIcon, Window as WindowHandle, WindowAttributes, WindowId as HandleId};
 
 use crate::app::{
     AppDriver, DriverCtx, WgpuContext, WgpuLimits, masonry_resize_direction_to_winit,
@@ -144,6 +144,7 @@ pub struct Window {
     pub(crate) handle: Arc<WindowHandle>,
     pub(crate) accesskit_adapter: Adapter,
     event_reducer: WindowEventReducer,
+    former_click: FormerClick,
     pub(crate) render_root: RenderRoot,
     pub(crate) base_color: Color,
     gpu_frames: GpuFrames,
@@ -207,6 +208,25 @@ impl FramePace {
     }
 }
 
+/// Ferment patch: the further presses of a double click whose first press
+/// replaced the content of its window ([`DriverCtx::replace_window`]) are not
+/// for the new one.
+#[derive(Default)]
+struct FormerClick {
+    going_on: bool,
+}
+
+impl FormerClick {
+    /// Whether the new content takes this event.
+    fn admit(&mut self, event: &PointerEvent) -> bool {
+        let PointerEvent::Down(press) = event else {
+            return true;
+        };
+        self.going_on &= press.state.count > 1;
+        !self.going_on
+    }
+}
+
 /// Bounded submissions on the existing renderer queue. Completion only retires
 /// a token; it never retains a window or touches a removed widget tree.
 #[derive(Default)]
@@ -265,19 +285,14 @@ impl Window {
             handle,
             accesskit_adapter,
             event_reducer: WindowEventReducer::default(),
-            render_root: RenderRoot::new(
+            former_click: FormerClick::default(),
+            render_root: new_render_root(
+                window_id,
                 root_widget,
-                move |signal| {
-                    signal_sender.clone().send((window_id, signal)).unwrap();
-                },
-                RenderRootOptions {
-                    default_properties,
-                    use_system_fonts: true,
-                    size_policy: WindowSizePolicy::User,
-                    size,
-                    scale_factor,
-                    test_font: None,
-                },
+                signal_sender,
+                default_properties,
+                size,
+                scale_factor,
             ),
             base_color,
             gpu_frames: GpuFrames::default(),
@@ -307,6 +322,31 @@ impl Window {
     pub fn base_color(&mut self) -> &mut Color {
         &mut self.base_color
     }
+}
+
+/// The widget tree of a window, which reports its signals under the window's id.
+fn new_render_root(
+    window_id: WindowId,
+    root_widget: NewWidget<dyn Widget>,
+    signal_sender: Sender<(WindowId, RenderRootSignal)>,
+    default_properties: Arc<DefaultProperties>,
+    size: PhysicalSize<u32>,
+    scale_factor: f64,
+) -> RenderRoot {
+    RenderRoot::new(
+        root_widget,
+        move |signal| {
+            signal_sender.clone().send((window_id, signal)).unwrap();
+        },
+        RenderRootOptions {
+            default_properties,
+            use_system_fonts: true,
+            size_policy: WindowSizePolicy::User,
+            size,
+            scale_factor,
+            test_font: None,
+        },
+    )
 }
 
 impl Debug for Window {
@@ -704,12 +744,7 @@ impl MasonryState {
         event_loop: &ActiveEventLoop,
         new_window: NewWindow,
     ) -> Result<(), WindowCreationError> {
-        if self.window_id_to_handle_id.contains_key(&new_window.id)
-            || self
-                .new_windows
-                .iter()
-                .any(|window| window.id == new_window.id)
-        {
+        if self.has_window(new_window.id) {
             return Err(WindowCreationError::DuplicateId(new_window.id));
         }
         if self.is_suspended {
@@ -743,12 +778,7 @@ impl MasonryState {
 
         let handle_id = handle.id();
         let scale_factor = handle.scale_factor();
-
-        // https://github.com/rust-windowing/winit/issues/2308
-        #[cfg(target_os = "ios")]
-        let size = handle.outer_size();
-        #[cfg(not(target_os = "ios"))]
-        let size = handle.inner_size();
+        let size = content_size(&handle);
 
         #[cfg_attr(
             not(target_os = "windows"),
@@ -774,6 +804,74 @@ impl MasonryState {
         self.window_id_to_handle_id.insert(window.id, handle_id);
         self.windows.insert(handle_id, window);
         Ok(())
+    }
+
+    /// Whether a window has this id, or one that waits to be created.
+    fn has_window(&self, id: WindowId) -> bool {
+        self.window_id_to_handle_id.contains_key(&id)
+            || self.new_windows.iter().any(|window| window.id == id)
+    }
+
+    /// Ferment patch: see [`DriverCtx::replace_window`].
+    pub(crate) fn replace_window(&mut self, window_id: WindowId, new_window: NewWindow) {
+        let new_id = new_window.id;
+        assert!(
+            !self.has_window(new_id),
+            "attempted to show a window with id {new_id:?} but a window with that id already exists",
+        );
+        tracing::debug!(
+            window_id = window_id.trace(),
+            new_window_id = new_id.trace(),
+            "replacing window"
+        );
+        let handle_id = self
+            .window_id_to_handle_id
+            .remove(&window_id)
+            .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"));
+        self.window_id_to_handle_id.insert(new_id, handle_id);
+        let window = self.windows.get_mut(&handle_id).unwrap();
+
+        // Set again on the native window what its content decides.
+        window.handle.set_ime_allowed(false);
+        window.handle.set_cursor(CursorIcon::Default);
+        window.handle.set_title(&new_window.attributes.title);
+        window
+            .handle
+            .set_min_inner_size(new_window.attributes.min_inner_size);
+
+        // The native layers of the former content leave with the first frame of
+        // the new one. Until then they keep their last picture, as the window does.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if !window.native_layers.is_empty() {
+            self.closed_with_layers.push(window_id);
+        }
+
+        let access_tree_active = window.render_root.access_tree_active();
+        window.render_root = new_render_root(
+            new_id,
+            new_window.root_widget,
+            self.signal_sender.clone(),
+            self.default_properties.clone(),
+            content_size(&window.handle),
+            window.handle.scale_factor(),
+        );
+        // The system tells a window these things once, not once for each content.
+        if access_tree_active {
+            window
+                .render_root
+                .handle_window_event(WindowEvent::EnableAccessTree);
+        }
+        if !window.handle.has_focus() {
+            window
+                .render_root
+                .handle_text_event(TextEvent::WindowFocusChange(false));
+        }
+        window.id = new_id;
+        window.base_color = new_window.base_color;
+        window.former_click = FormerClick { going_on: true };
+        window.shown = None;
+        window.submitted_frames = 0;
+        window.handle.request_redraw();
     }
 
     pub(crate) fn close_window(&mut self, window_id: WindowId) {
@@ -1400,7 +1498,9 @@ impl MasonryState {
                     }
                 }
                 WindowEventTranslation::Pointer(p) => {
-                    window.render_root.handle_pointer_event(p);
+                    if window.former_click.admit(&p) {
+                        window.render_root.handle_pointer_event(p);
+                    }
                 }
             }
         }
@@ -1898,6 +1998,15 @@ fn repaint_layers(window: &mut Window) {
     }
 }
 
+fn content_size(handle: &WindowHandle) -> PhysicalSize<u32> {
+    // https://github.com/rust-windowing/winit/issues/2308
+    if cfg!(target_os = "ios") {
+        handle.outer_size()
+    } else {
+        handle.inner_size()
+    }
+}
+
 fn create_surface(
     render_cx: &mut RenderContext,
     handle: Arc<WindowHandle>,
@@ -1913,6 +2022,10 @@ fn create_surface(
 
 #[cfg(test)]
 mod presentation_tests {
+    use masonry_core::core::{
+        PointerButton, PointerButtonEvent, PointerInfo, PointerState, PointerType,
+    };
+
     use super::*;
 
     #[test]
@@ -1967,6 +2080,32 @@ mod presentation_tests {
         assert!(unknown.admit(start, None));
         assert_eq!(unknown.period, Some(Duration::from_nanos(16_666_667)));
         assert!(!unknown.admit(halfway, Some(0)));
+    }
+
+    #[test]
+    fn the_rest_of_a_double_click_is_not_for_the_content_it_opened() {
+        let pointer = PointerInfo {
+            pointer_id: None,
+            persistent_device_id: None,
+            pointer_type: PointerType::Mouse,
+        };
+        let press = |count| {
+            PointerEvent::Down(PointerButtonEvent {
+                button: Some(PointerButton::Primary),
+                pointer,
+                state: PointerState {
+                    count,
+                    ..Default::default()
+                },
+            })
+        };
+        let mut click = FormerClick { going_on: true };
+        assert!(!click.admit(&press(2)));
+        assert!(click.admit(&PointerEvent::Leave(pointer)));
+        assert!(!click.admit(&press(3)));
+        assert!(click.admit(&press(1)));
+        assert!(click.admit(&press(2)), "a double click of its own");
+        assert!(FormerClick::default().admit(&press(2)));
     }
 
     #[test]
