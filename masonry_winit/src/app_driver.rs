@@ -86,6 +86,8 @@ impl<'a> DriverCtx<'a> {
 /// (textures, pipelines, etc.) using the same `Device`/`Queue` as Masonry.
 #[derive(Debug)]
 pub struct WgpuContext<'a> {
+    /// The application's graphics generation before this device was requested.
+    pub generation: u64,
     /// The WGPU instance used by Masonry.
     pub instance: &'a wgpu::Instance,
     /// The WGPU adapter used to create the device.
@@ -157,6 +159,24 @@ pub trait AppDriver {
 
     /// Called when Masonry has created its WGPU device.
     fn on_wgpu_ready(&mut self, _wgpu: &WgpuContext<'_>) {}
+
+    /// Current graphics generation. After a confirmed loss, advance this and
+    /// send [`DropGraphics`](crate::app::MasonryUserEvent::DropGraphics).
+    fn graphics_generation(&self) -> u64 {
+        0
+    }
+
+    /// Whether repeated failures have stopped playback on the graphics card.
+    fn graphics_stopped(&self) -> bool {
+        false
+    }
+
+    /// Release application resources before Masonry drops the old device.
+    fn on_graphics_dropped(&mut self) {}
+
+    /// A window could not acquire a frame. Check the device before reporting
+    /// a graphics loss. A surface can fail while the device is healthy.
+    fn on_surface_lost(&mut self, _device: &wgpu::Device) {}
 
     /// Supply an application renderer for a prepared frame on the window's device.
     /// Returning `None` selects Masonry's configured backend.

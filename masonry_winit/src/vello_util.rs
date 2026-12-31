@@ -14,11 +14,12 @@ use wgpu::{
 };
 use winit::event_loop::OwnedDisplayHandle;
 
-use crate::app_driver::WgpuLimits;
+use crate::app_driver::{AppDriver, WgpuContext, WgpuLimits};
 
 #[derive(Debug)]
 pub(crate) enum RenderSurfaceError {
     CreateSurface(wgpu::CreateSurfaceError),
+    RequestDevice(wgpu::RequestDeviceError),
     NoCompatibleDevice,
     UnsupportedSurfaceFormat,
 }
@@ -27,6 +28,7 @@ impl core::fmt::Display for RenderSurfaceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::CreateSurface(err) => write!(f, "creating surface failed: {err}"),
+            Self::RequestDevice(err) => write!(f, "requesting device failed: {err}"),
             Self::NoCompatibleDevice => write!(f, "no compatible WGPU device found"),
             Self::UnsupportedSurfaceFormat => write!(f, "unsupported surface format"),
         }
@@ -37,7 +39,11 @@ impl std::error::Error for RenderSurfaceError {}
 
 /// Simple render context that maintains wgpu state for rendering the pipeline.
 pub(crate) struct RenderContext {
-    pub instance: Instance,
+    instance: Option<Instance>,
+    generation: u64,
+    display: OwnedDisplayHandle,
+    async_presentation: bool,
+    first_card: Option<wgpu::AdapterInfo>,
     /// Created devices used by this context.
     ///
     /// Invariants:
@@ -59,6 +65,23 @@ pub(crate) struct DeviceHandle {
     pub(crate) adapter: wgpu::Adapter,
     pub device: Device,
     pub queue: wgpu::Queue,
+    surface_lost: std::cell::Cell<bool>,
+}
+
+impl DeviceHandle {
+    pub(crate) fn surface_lost(&self, driver: &mut dyn AppDriver) {
+        if !self.surface_lost.replace(true) {
+            driver.on_surface_lost(&self.device);
+        }
+    }
+}
+
+fn same_card(first: &wgpu::AdapterInfo, candidate: &wgpu::AdapterInfo) -> bool {
+    first.backend == candidate.backend
+        && (first.vendor, first.device) == (candidate.vendor, candidate.device)
+        && (first.device != 0 || first.name == candidate.name)
+        && (first.device_pci_bus_id.is_empty()
+            || first.device_pci_bus_id == candidate.device_pci_bus_id)
 }
 
 /// The graphics card windows draw on: PCI vendor and device ID, and name.
@@ -77,6 +100,47 @@ pub fn choose_card(vendor: u32, device: u32, name: &str) -> bool {
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
     pub(crate) fn new(display: OwnedDisplayHandle, async_presentation: bool) -> Self {
+        Self {
+            display,
+            async_presentation,
+            instance: None,
+            generation: 0,
+            first_card: None,
+            devices: Vec::new(),
+            #[cfg(target_os = "windows")]
+            own_slot_wait: false,
+            requested_features: wgpu::Features::empty(),
+            requested_limits: WgpuLimits::Default,
+        }
+    }
+
+    /// A fresh instance must enumerate the adapters after the retry delay.
+    /// A DXGI factory made before the card returned can still omit it.
+    pub(crate) fn replacement(&self) -> Self {
+        Self {
+            first_card: self.first_card.clone(),
+            requested_features: self.requested_features,
+            requested_limits: self.requested_limits.clone(),
+            ..Self::new(self.display.clone(), self.async_presentation)
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn waiting_for_card(&self) -> bool {
+        self.first_card.is_some() && self.devices.is_empty()
+    }
+
+    pub(crate) fn instance(&self) -> &Instance {
+        self.instance
+            .as_ref()
+            .expect("window surface has an instance")
+    }
+
+    pub(crate) fn prepare(&mut self, generation: u64) {
+        if self.instance.is_some() {
+            return;
+        }
+        self.generation = generation;
         // Windows presents with Vulkan or DX12. An OpenGL backend that only
         // lists adapters still makes a context, which loads the display
         // driver's OpenGL library; that library can crash while the process
@@ -96,32 +160,22 @@ impl RenderContext {
         // in `get_current_texture`, on the UI thread. `FrameSlots` waits for it.
         // A host that presents synchronously keeps wgpu's own wait.
         #[cfg(target_os = "windows")]
-        let own_slot_wait = {
+        {
             use wgpu::Dx12UseFrameLatencyWaitableObject as Waitable;
             let option = &mut backend_options.dx12.latency_waitable_object;
-            if async_presentation && Waitable::from_env().is_none() {
+            if self.async_presentation && Waitable::from_env().is_none() {
                 *option = Waitable::DontWait;
             }
-            matches!(option, Waitable::DontWait)
-        };
-        #[cfg(not(target_os = "windows"))]
-        let _ = async_presentation;
-        let instance = Instance::new(wgpu::InstanceDescriptor {
+            self.own_slot_wait = matches!(option, Waitable::DontWait);
+        }
+        self.instance = Some(Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags,
             backend_options,
             memory_budget_thresholds: MemoryBudgetThresholds::default(),
             // Some backends require the display to be present, like GLES.
-            display: Some(Box::new(display)),
-        });
-        Self {
-            instance,
-            devices: Vec::new(),
-            #[cfg(target_os = "windows")]
-            own_slot_wait,
-            requested_features: wgpu::Features::empty(),
-            requested_limits: WgpuLimits::Default,
-        }
+            display: Some(Box::new(self.display.clone())),
+        }));
     }
 
     pub(crate) fn set_wgpu_device_options(
@@ -160,14 +214,16 @@ impl RenderContext {
         width: u32,
         height: u32,
         present_mode: PresentMode,
+        driver: &mut dyn AppDriver,
     ) -> Result<RenderSurface<'w>, RenderSurfaceError> {
         self.create_render_surface(
-            self.instance
+            self.instance()
                 .create_surface(window.into())
                 .map_err(RenderSurfaceError::CreateSurface)?,
             width,
             height,
             present_mode,
+            driver,
         )
         .await
     }
@@ -179,13 +235,29 @@ impl RenderContext {
         width: u32,
         height: u32,
         present_mode: PresentMode,
+        driver: &mut dyn AppDriver,
     ) -> Result<RenderSurface<'w>, RenderSurfaceError> {
-        let dev_id = self
-            .device(Some(&surface))
-            .await
-            .ok_or(RenderSurfaceError::NoCompatibleDevice)?;
-
+        let generation = self.generation;
+        if driver.graphics_generation() != generation {
+            return Err(RenderSurfaceError::NoCompatibleDevice);
+        }
+        let devices_before = self.devices.len();
+        let dev_id = self.device(Some(&surface)).await?;
+        if driver.graphics_generation() != generation {
+            return Err(RenderSurfaceError::NoCompatibleDevice);
+        }
         let device_handle = &self.devices[dev_id];
+        if self.devices.len() != devices_before {
+            // Install the application's error and device loss callbacks before
+            // the first allocation or swap chain configuration on the device.
+            driver.on_wgpu_ready(&WgpuContext {
+                generation,
+                instance: self.instance(),
+                adapter: &device_handle.adapter,
+                device: &device_handle.device,
+                queue: &device_handle.queue,
+            });
+        }
         let capabilities = surface.get_capabilities(&device_handle.adapter);
         let format = capabilities
             .formats
@@ -285,8 +357,12 @@ impl RenderContext {
             target_view,
             blitter,
             resizing: false,
+            lost: false,
         };
         self.configure_surface(&surface);
+        if driver.graphics_generation() != generation {
+            return Err(RenderSurfaceError::NoCompatibleDevice);
+        }
         Ok(surface)
     }
 
@@ -364,7 +440,7 @@ impl RenderContext {
     pub(crate) async fn device(
         &mut self,
         compatible_surface: Option<&Surface<'_>>,
-    ) -> Option<usize> {
+    ) -> Result<usize, RenderSurfaceError> {
         let compatible = match compatible_surface {
             Some(s) => self
                 .devices
@@ -374,19 +450,32 @@ impl RenderContext {
                 .map(|(i, _)| i),
             None => (!self.devices.is_empty()).then_some(0),
         };
-        if compatible.is_none() {
-            return self.new_device(compatible_surface).await;
+        match compatible {
+            Some(id) => Ok(id),
+            None => self.new_device(compatible_surface).await,
         }
-        compatible
     }
 
-    /// Creates a compatible device handle id.
-    async fn new_device(&mut self, compatible_surface: Option<&Surface<'_>>) -> Option<usize> {
+    async fn select_adapter(
+        &self,
+        compatible_surface: Option<&Surface<'_>>,
+    ) -> Option<wgpu::Adapter> {
+        if let Some(first) = &self.first_card {
+            return self
+                .instance()
+                .enumerate_adapters(first.backend.into())
+                .await
+                .into_iter()
+                .find(|adapter| {
+                    same_card(first, &adapter.get_info())
+                        && compatible_surface.is_none_or(|s| adapter.is_surface_supported(s))
+                });
+        }
         // The chosen card when it can present to this surface; otherwise the
         // usual choice, which `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` steer.
         let chosen = match CHOSEN_CARD.get() {
             Some((vendor, device, name)) if std::env::var_os("WGPU_ADAPTER_NAME").is_none() => self
-                .instance
+                .instance()
                 .enumerate_adapters(wgpu::Backends::all())
                 .await
                 .into_iter()
@@ -402,15 +491,26 @@ impl RenderContext {
                 }),
             _ => None,
         };
-        let adapter = match chosen {
-            Some(adapter) => adapter,
+        match chosen {
+            Some(adapter) => Some(adapter),
             None => wgpu::util::initialize_adapter_from_env_or_default(
-                &self.instance,
+                self.instance(),
                 compatible_surface,
             )
             .await
-            .ok()?,
-        };
+            .ok(),
+        }
+    }
+
+    /// Creates a compatible device handle id.
+    async fn new_device(
+        &mut self,
+        compatible_surface: Option<&Surface<'_>>,
+    ) -> Result<usize, RenderSurfaceError> {
+        let adapter = self
+            .select_adapter(compatible_surface)
+            .await
+            .ok_or(RenderSurfaceError::NoCompatibleDevice)?;
         let supported_features = adapter.features();
         let required_limits = match &self.requested_limits {
             WgpuLimits::Default => wgpu::Limits::default(),
@@ -431,14 +531,16 @@ impl RenderContext {
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
             })
             .await
-            .ok()?;
+            .map_err(RenderSurfaceError::RequestDevice)?;
+        self.first_card.get_or_insert_with(|| adapter.get_info());
         let device_handle = DeviceHandle {
             adapter,
             device,
             queue,
+            surface_lost: std::cell::Cell::new(false),
         };
         self.devices.push(device_handle);
-        Some(self.devices.len() - 1)
+        Ok(self.devices.len() - 1)
     }
 }
 
@@ -500,6 +602,7 @@ pub(crate) fn window_is_in_live_resize(window: &winit::window::Window) -> bool {
 
 /// Combination of surface and its configuration.
 pub(crate) struct RenderSurface<'s> {
+    pub lost: bool,
     pub surface: std::sync::Arc<Surface<'s>>,
     #[cfg(target_os = "macos")]
     pub drawables: Option<Drawables>,
@@ -721,6 +824,35 @@ impl std::fmt::Debug for RenderSurface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_uses_the_same_card_and_backend_after_a_driver_restart() {
+        let mut first = wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12);
+        first.vendor = 0x10de;
+        first.device = 0x1f14;
+        first.device_pci_bus_id = "0000:01:00.0".into();
+        let mut candidate = first.clone();
+        candidate.driver_info = "new driver".into();
+        assert!(same_card(&first, &candidate));
+        candidate.backend = wgpu::Backend::Vulkan;
+        assert!(!same_card(&first, &candidate));
+        candidate.backend = first.backend;
+        candidate.device_pci_bus_id = "0000:02:00.0".into();
+        assert!(!same_card(&first, &candidate));
+        candidate.device_pci_bus_id.clear();
+        assert!(!same_card(&first, &candidate));
+        first.device_pci_bus_id.clear();
+        candidate.vendor = 0x8086;
+        assert!(!same_card(&first, &candidate));
+
+        let mut metal =
+            wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal);
+        metal.name = "Apple M2".into();
+        let mut other = metal.clone();
+        assert!(same_card(&metal, &other));
+        other.name = "Apple M3".into();
+        assert!(!same_card(&metal, &other));
+    }
 
     #[test]
     fn requested_features_are_intersected_with_adapter_features() {

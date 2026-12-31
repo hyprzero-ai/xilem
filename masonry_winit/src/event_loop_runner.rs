@@ -34,8 +34,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, OwnedDisplayHandle};
 use winit::window::{CursorIcon, Window as WindowHandle, WindowAttributes, WindowId as HandleId};
 
 use crate::app::{
-    AppDriver, DriverCtx, WgpuContext, WgpuLimits, masonry_resize_direction_to_winit,
-    winit_ime_to_masonry,
+    AppDriver, DriverCtx, WgpuLimits, masonry_resize_direction_to_winit, winit_ime_to_masonry,
 };
 use crate::app_driver::{WindowCreationError, WindowId};
 use crate::vello_util::{RenderContext, RenderSurface};
@@ -54,6 +53,9 @@ pub enum MasonryUserEvent {
     ///
     /// Higher-level GUI frameworks may send these to winit from background threads to wake up the event loop.
     AsyncAction(WindowId, ErasedAction),
+    /// The application lost its graphics card. Discard devices created
+    /// before this generation, keeping windows and event routing intact.
+    DropGraphics(u64),
 }
 
 impl From<accesskit_winit::Event> for MasonryUserEvent {
@@ -240,6 +242,13 @@ struct GpuFrames {
 impl GpuFrames {
     const LIMIT: usize = 2;
 
+    fn reset(&mut self) {
+        *self = Self {
+            occluded: self.occluded,
+            ..Self::default()
+        };
+    }
+
     fn retire(&mut self) {
         while self
             .pending
@@ -265,6 +274,61 @@ impl GpuFrames {
         let done = Arc::new(AtomicBool::new(false));
         self.pending.push_back(done.clone());
         queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+    }
+}
+
+/// All windows share a device request. A second redraw must not skip the
+/// delay after the first window failed to get the card.
+#[derive(Default)]
+struct Graphics {
+    generation: Option<u64>,
+    deadline: Option<PollInstant>,
+    attempts: u32,
+    last_error: Option<String>,
+    stopped: bool,
+}
+
+impl Graphics {
+    fn lost(&mut self, generation: u64, stopped: bool, now: PollInstant) -> bool {
+        if self.generation.is_some_and(|seen| seen >= generation) {
+            return false;
+        }
+        let already_stopped = self.stopped && stopped;
+        *self = Self {
+            generation: Some(generation),
+            stopped,
+            ..Self::default()
+        };
+        // Give the editor a chance to show why the picture stopped.
+        self.pause(now, already_stopped);
+        true
+    }
+
+    fn pause(&mut self, now: PollInstant, stopped: bool) {
+        let delay = if stopped {
+            Duration::from_secs(16)
+        } else {
+            Duration::from_millis(250 << self.attempts.min(4))
+        };
+        self.deadline = Some(now + delay);
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    fn failed(&mut self, now: PollInstant, stopped: bool, reason: String) {
+        if self.last_error.as_ref() != Some(&reason) {
+            tracing::warn!(%reason, "waiting for window graphics");
+            self.last_error = Some(reason);
+        }
+        self.pause(now, stopped);
+    }
+
+    fn retry(&mut self, now: PollInstant) -> bool {
+        self.deadline.take_if(|deadline| *deadline <= now).is_some()
+    }
+
+    fn ready(&mut self) {
+        self.last_error = None;
+        self.attempts = 0;
     }
 }
 
@@ -371,6 +435,7 @@ pub struct MasonryState {
     /// We aren't allowed to have any `Surface`s, and we also don't expect to receive any events.
     /// See [`ApplicationHandler::suspended()`] for details.
     is_suspended: bool,
+    graphics: Graphics,
     render_cx: RenderContext,
     renderer: ImagingRenderer,
     async_presentation: bool,
@@ -590,6 +655,7 @@ impl MasonryState {
 
         Self {
             is_suspended: true,
+            graphics: Graphics::default(),
             render_cx,
             renderer: ImagingRenderer::new(),
             async_presentation,
@@ -904,6 +970,17 @@ impl MasonryState {
     // --- MARK: REDRAW
     fn redraw(&mut self, handle_id: HandleId, app_driver: &mut dyn AppDriver) {
         let _span = info_span!("redraw");
+        let generation = app_driver.graphics_generation();
+        if *self.graphics.generation.get_or_insert(generation) != generation {
+            // DropGraphics is in the event queue. Do not touch the old device.
+            return;
+        }
+        if self.graphics.stopped {
+            self.graphics.stopped = app_driver.graphics_stopped();
+        }
+        if self.graphics.deadline.is_some() && !self.surfaces.contains_key(&handle_id) {
+            return;
+        }
         #[cfg(target_os = "windows")]
         self.report_lost_layers(app_driver);
 
@@ -1007,6 +1084,15 @@ impl MasonryState {
             && let Some(drawables) = surface.drawables.as_mut().filter(|d| d.pending)
         {
             let result = drawables.take();
+            if matches!(
+                result,
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation
+            ) {
+                self.render_cx.devices[surface.dev_id].surface_lost(app_driver);
+                if app_driver.graphics_generation() != generation {
+                    return;
+                }
+            }
             let changing = surface.config.width != size.width
                 || surface.config.height != size.height
                 || surface.requested_mode.is_some()
@@ -1042,16 +1128,24 @@ impl MasonryState {
         } else {
             // A new surface shows nothing yet.
             window.shown = None;
-            let devices_before = self.render_cx.devices.len();
             let mode = if software_paced {
                 wgpu::PresentMode::AutoNoVsync
             } else {
                 wgpu::PresentMode::AutoVsync
             };
+            self.render_cx.prepare(generation);
             #[cfg(target_os = "windows")]
-            let surface = match create_composed_surface(&mut self.render_cx, window, size, mode) {
-                Some(surface) => surface,
-                None => {
+            let surface = match create_composed_surface(
+                &mut self.render_cx,
+                window,
+                size,
+                mode,
+                app_driver,
+                generation,
+            ) {
+                Ok(Some(surface)) => Ok(surface),
+                Err(error) => Err(error),
+                Ok(None) => {
                     if window.composed && !crate::external_layers::enabled() {
                         // Before this window paints; the others repaint once
                         // `report_lost_layers` runs.
@@ -1063,29 +1157,48 @@ impl MasonryState {
                             self.closed_with_layers.push(window.id);
                         }
                     }
-                    create_surface(&mut self.render_cx, window.handle.clone(), size, mode)
+                    create_surface(
+                        &mut self.render_cx,
+                        window.handle.clone(),
+                        size,
+                        mode,
+                        app_driver,
+                    )
                 }
             };
             #[cfg(not(target_os = "windows"))]
-            let surface = create_surface(&mut self.render_cx, window.handle.clone(), size, mode);
-            let dev_id = surface.dev_id;
+            let surface = create_surface(
+                &mut self.render_cx,
+                window.handle.clone(),
+                size,
+                mode,
+                app_driver,
+            );
+            let surface = match surface {
+                Ok(surface) => surface,
+                Err(error) => {
+                    if let Some(device) = self.render_cx.devices.first() {
+                        device.surface_lost(app_driver);
+                    } else {
+                        self.render_cx = self.render_cx.replacement();
+                    }
+                    if generation == app_driver.graphics_generation() {
+                        self.graphics.failed(
+                            PollInstant::now(),
+                            app_driver.graphics_stopped(),
+                            error.to_string(),
+                        );
+                    }
+                    return;
+                }
+            };
             self.surfaces.insert(handle_id, surface);
-            let surface = self.surfaces.get_mut(&handle_id).unwrap();
-
-            if self.render_cx.devices.len() != devices_before {
-                let device_handle = &self.render_cx.devices[dev_id];
-                let wgpu = WgpuContext {
-                    instance: &self.render_cx.instance,
-                    adapter: &device_handle.adapter,
-                    device: &device_handle.device,
-                    queue: &device_handle.queue,
-                };
-                app_driver.on_wgpu_ready(&wgpu);
-            }
-
-            surface
+            self.surfaces.get_mut(&handle_id).unwrap()
         };
 
+        if generation != app_driver.graphics_generation() {
+            return;
+        }
         let now = Instant::now();
         // TODO: this calculation uses wall-clock time of the paint call, which
         // potentially has jitter.
@@ -1206,7 +1319,7 @@ impl MasonryState {
                 window.native_layers.sync(
                     composition,
                     crate::composition::Gpu {
-                        instance: &self.render_cx.instance,
+                        instance: self.render_cx.instance(),
                         device: &self.render_cx.devices[surface.dev_id],
                     },
                     &placeholders,
@@ -1238,6 +1351,10 @@ impl MasonryState {
             &overlays,
         );
         let base_color = window.base_color;
+        if generation != app_driver.graphics_generation() {
+            return;
+        }
+        let first_frame = window.shown.is_none();
         let shown = Self::render(
             surface,
             window,
@@ -1249,6 +1366,9 @@ impl MasonryState {
             drawable.take(),
         );
         window.shown = shown.then_some(base_color);
+        if first_frame && shown && self.graphics.deadline.is_none() {
+            self.graphics.ready();
+        }
         // The layers move with the frame that leaves room for them. Without one
         // they wait for the next.
         #[cfg(target_os = "windows")]
@@ -1279,6 +1399,16 @@ impl MasonryState {
             let _span = tracing::info_span!("Updating accessibility tree").entered();
             window.accesskit_adapter.update_if_active(|| tree_update);
         }
+        if surface.lost && generation == app_driver.graphics_generation() {
+            // A surface can be lost on its own. Recreate just this window's
+            // surface, leaving other windows and the graphics device intact.
+            self.surfaces.remove(&handle_id);
+            self.graphics.failed(
+                PollInstant::now(),
+                app_driver.graphics_stopped(),
+                "window surface lost".into(),
+            );
+        }
     }
 
     // --- MARK: RENDER
@@ -1305,6 +1435,9 @@ impl MasonryState {
             Self::acquire_surface_texture(surface, window, render_cx)
         });
         let Some(surface_texture) = acquired else {
+            if surface.lost {
+                render_cx.devices[dev_id].surface_lost(app_driver);
+            }
             return false;
         };
 
@@ -1360,6 +1493,9 @@ impl MasonryState {
                 | CurrentSurfaceTexture::Suboptimal(texture) => return Some(texture),
                 CurrentSurfaceTexture::Outdated if !reconfigured => {
                     let size = window.handle.inner_size();
+                    if size.width == 0 || size.height == 0 {
+                        return None;
+                    }
                     render_cx.resize_surface(surface, size.width, size.height);
                     reconfigured = true;
                 }
@@ -1370,7 +1506,7 @@ impl MasonryState {
                     );
                     return None;
                 }
-                other if reconfigured => {
+                other @ CurrentSurfaceTexture::Outdated => {
                     // This is a common occurrence on X11 and Xwayland with NVIDIA drivers
                     // when opening and resizing the window.
                     tracing::error!(
@@ -1378,10 +1514,8 @@ impl MasonryState {
                     );
                     return None;
                 }
-                other => {
-                    tracing::error!(
-                        "Couldn't get swap chain texture, operation unrecoverable: {other:?}"
-                    );
+                CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Validation => {
+                    surface.lost = true;
                     return None;
                 }
             }
@@ -1588,6 +1722,41 @@ impl MasonryState {
     ) {
     }
 
+    fn drop_graphics(&mut self, generation: u64, driver: &mut dyn AppDriver) {
+        if !self
+            .graphics
+            .lost(generation, driver.graphics_stopped(), PollInstant::now())
+        {
+            return;
+        }
+        driver.on_graphics_dropped();
+        // Drop the request channels too. The acquisition threads exit without
+        // making the event loop wait for a drawable or a DX12 frame slot.
+        self.surfaces.clear();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        for window in self.windows.values_mut() {
+            if !window.native_layers.is_empty() {
+                driver.on_external_layers(window.id, &[]);
+            }
+            // Core Animation retains layers attached to the view.
+            #[cfg(target_os = "macos")]
+            window.native_layers.detach();
+            // Even an empty DirectComposition tree can keep the black Solid.
+            window.native_layers = Default::default();
+            #[cfg(target_os = "windows")]
+            {
+                window.composition = None;
+            }
+        }
+        self.renderer = ImagingRenderer::new();
+        for window in self.windows.values_mut() {
+            window.gpu_frames.reset();
+            window.frame_pace = FramePace::default();
+            window.shown = None;
+        }
+        self.render_cx = self.render_cx.replacement();
+    }
+
     // --- MARK: USER_EVENT
     /// Delegate method for [`ApplicationHandler::user_event()`].
     pub fn handle_user_event(
@@ -1596,24 +1765,16 @@ impl MasonryState {
         event: MasonryUserEvent,
         app_driver: &mut dyn AppDriver,
     ) {
-        let window = match &event {
-            MasonryUserEvent::AccessKit(handle_id, ..) => {
-                let Some(state) = self.windows.get_mut(handle_id) else {
+        match event {
+            MasonryUserEvent::DropGraphics(generation) => {
+                self.drop_graphics(generation, app_driver);
+                return;
+            }
+            MasonryUserEvent::AccessKit(handle_id, event) => {
+                let Some(window) = self.windows.get_mut(&handle_id) else {
                     tracing::warn!(handle = ?handle_id, "Got accesskit user event for unknown window");
                     return;
                 };
-                state
-            }
-            MasonryUserEvent::AsyncAction(window_id, ..) => {
-                let Some(window_id) = self.window_id_to_handle_id.get(window_id) else {
-                    tracing::warn!(id = ?window_id, "Got action user event for unknown window");
-                    return;
-                };
-                self.windows.get_mut(window_id).unwrap()
-            }
-        };
-        match event {
-            MasonryUserEvent::AccessKit(_, event) => {
                 match event {
                     // Note that this event can be called at any time, even multiple times if
                     // the user restarts their screen reader.
@@ -1632,9 +1793,13 @@ impl MasonryState {
                     }
                 }
             }
-            MasonryUserEvent::AsyncAction(_, action) => {
+            MasonryUserEvent::AsyncAction(window_id, action) => {
+                if !self.window_id_to_handle_id.contains_key(&window_id) {
+                    tracing::warn!(id = ?window_id, "Got action user event for unknown window");
+                    return;
+                }
                 app_driver.on_async_action(
-                    window.id,
+                    window_id,
                     &mut DriverCtx::new(self, event_loop),
                     action,
                 );
@@ -1671,7 +1836,7 @@ impl MasonryState {
                 window.native_layers.refresh_overlays(
                     composition,
                     crate::composition::Gpu {
-                        instance: &self.render_cx.instance,
+                        instance: self.render_cx.instance(),
                         device: &self.render_cx.devices[surface.dev_id],
                     },
                     window.handle.scale_factor(),
@@ -1679,7 +1844,19 @@ impl MasonryState {
                 composition.commit();
             }
         }
-        if !self.async_presentation {
+        if let Some(previous) = self.gpu_poll_deadline.take()
+            && event_loop.control_flow() == ControlFlow::WaitUntil(previous)
+        {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+        if !self.is_suspended && self.graphics.retry(PollInstant::now()) {
+            for (handle, window) in &self.windows {
+                if !self.surfaces.contains_key(handle) {
+                    window.handle.request_redraw();
+                }
+            }
+        }
+        if !self.async_presentation && self.graphics.deadline.is_none() {
             return;
         }
         let devices: HashSet<_> = self
@@ -1695,7 +1872,7 @@ impl MasonryState {
         }
         let mut pending = false;
         let now = PollInstant::now();
-        let mut wake = None;
+        let mut wake = self.graphics.deadline.filter(|_| !self.is_suspended);
         for (handle_id, window) in &mut self.windows {
             window.gpu_frames.retire();
             pending |= !window.gpu_frames.pending.is_empty();
@@ -1715,11 +1892,6 @@ impl MasonryState {
                     window.handle.request_redraw();
                 }
             }
-        }
-        if let Some(previous) = self.gpu_poll_deadline.take()
-            && event_loop.control_flow() == ControlFlow::WaitUntil(previous)
-        {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
         if pending {
             let poll = now + Duration::from_millis(2);
@@ -1923,8 +2095,9 @@ impl MasonryState {
     /// This affects what users commonly know as "VSync".
     pub fn set_present_mode(&mut self, window_id: WindowId, present_mode: wgpu::PresentMode) {
         let handle_id = self.handle_id(window_id);
-        let surface = self.surfaces.get_mut(&handle_id).unwrap();
-        surface.requested_mode = Some(present_mode);
+        if let Some(surface) = self.surfaces.get_mut(&handle_id) {
+            surface.requested_mode = Some(present_mode);
+        }
         self.windows[&handle_id].handle.request_redraw();
     }
 }
@@ -1938,14 +2111,17 @@ fn create_composed_surface(
     window: &mut Window,
     size: PhysicalSize<u32>,
     mode: wgpu::PresentMode,
-) -> Option<RenderSurface<'static>> {
+    driver: &mut dyn AppDriver,
+    generation: u64,
+) -> Result<Option<RenderSurface<'static>>, Box<dyn std::error::Error>> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     // A window that has a tree keeps it: Windows takes no swap chain of the
     // window itself beside one.
     if !window.composed || (window.composition.is_none() && !crate::external_layers::enabled()) {
-        return None;
+        return Ok(None);
     }
+    let mut candidate = None;
     let mut create = || -> Result<_, Box<dyn std::error::Error>> {
         let composition = match &window.composition {
             Some(composition) => composition,
@@ -1953,19 +2129,17 @@ fn create_composed_surface(
                 let RawWindowHandle::Win32(handle) = window.handle.window_handle()?.as_raw() else {
                     return Err("not a Win32 window".into());
                 };
-                window
-                    .composition
-                    .insert(crate::composition::Composition::new(
-                        handle.hwnd.get(),
-                        Arc::downgrade(&window.handle),
-                    )?)
+                candidate.insert(crate::composition::Composition::new(
+                    handle.hwnd.get(),
+                    Arc::downgrade(&window.handle),
+                )?)
             }
         };
         #[allow(unsafe_code, reason = "a surface on this window's own visual")]
         // SAFETY: the visual is live, and the surface keeps it.
         let surface = unsafe {
             render_cx
-                .instance
+                .instance()
                 .create_surface_unsafe(composition.window_target())
         }?;
         Ok(pollster::block_on(render_cx.create_render_surface(
@@ -1973,15 +2147,27 @@ fn create_composed_surface(
             size.width,
             size.height,
             mode,
+            driver,
         ))?)
     };
     match create() {
-        Ok(surface) => Some(surface),
+        Ok(surface) => {
+            if candidate.is_some() {
+                window.composition = candidate;
+            }
+            Ok(Some(surface))
+        }
         Err(error) => {
+            if let Some(device) = render_cx.devices.first() {
+                device.surface_lost(driver);
+            }
+            if driver.graphics_generation() != generation || render_cx.waiting_for_card() {
+                return Err(error);
+            }
             tracing::warn!(%error, "no native layers in this window; it shows pictures itself");
             window.composition = None;
             crate::external_layers::give_up();
-            None
+            Ok(None)
         }
     }
 }
@@ -2012,12 +2198,15 @@ fn create_surface(
     handle: Arc<WindowHandle>,
     size: PhysicalSize<u32>,
     mode: wgpu::PresentMode,
-) -> RenderSurface<'static> {
-    assert!(
-        size.width != 0 && size.height != 0,
-        "cannot create a surface with a width or height of zero"
-    );
-    pollster::block_on(render_cx.create_surface(handle, size.width, size.height, mode)).unwrap()
+    driver: &mut dyn AppDriver,
+) -> Result<RenderSurface<'static>, Box<dyn std::error::Error>> {
+    Ok(pollster::block_on(render_cx.create_surface(
+        handle,
+        size.width,
+        size.height,
+        mode,
+        driver,
+    ))?)
 }
 
 #[cfg(test)]
@@ -2027,6 +2216,79 @@ mod presentation_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn drop_graphics_reopens_frame_admission_only_for_a_new_generation() {
+        let mut graphics = Graphics {
+            generation: Some(3),
+            ..Graphics::default()
+        };
+        let mut frames = GpuFrames {
+            device: Some(1),
+            ..GpuFrames::default()
+        };
+        let old = Arc::new(AtomicBool::new(false));
+        frames.pending.push_back(old.clone());
+        assert!(!frames.admit(true), "old frame still owns the surface");
+
+        let start = PollInstant::now();
+        assert!(!graphics.lost(2, false, start));
+        assert!(!graphics.lost(3, false, start));
+        assert_eq!(graphics.deadline, None);
+        assert!(graphics.lost(4, false, start));
+        frames.reset();
+        let due = start + Duration::from_millis(250);
+        assert!(!graphics.lost(4, false, due));
+        assert!(!graphics.retry(due - Duration::from_nanos(1)));
+        assert!(graphics.retry(due));
+        assert!(!graphics.retry(due), "one redraw per window");
+        assert_eq!(frames.device, None);
+        assert!(!frames.deferred);
+        assert!(frames.admit(true), "can draw a new surface immediately");
+        frames.pending.push_back(Arc::new(AtomicBool::new(false)));
+        old.store(true, Ordering::Release);
+        assert!(
+            !frames.admit(true),
+            "old completion cannot retire a new frame"
+        );
+    }
+
+    #[test]
+    fn a_refused_surface_waits_and_retries_without_counting_a_card_loss() {
+        let mut graphics = Graphics {
+            generation: Some(1),
+            ..Graphics::default()
+        };
+        let mut now = PollInstant::now();
+        for ms in [250, 500, 1000, 2000, 4000, 4000, 4000] {
+            graphics.failed(now, false, "no surface".into());
+            assert_eq!(graphics.generation, Some(1));
+            now += Duration::from_millis(ms);
+            assert!(!graphics.retry(now - Duration::from_nanos(1)));
+            assert!(graphics.retry(now));
+        }
+        graphics.ready();
+        assert!(graphics.last_error.is_none());
+        graphics.failed(now, false, "no surface".into());
+        assert_eq!(graphics.deadline, Some(now + Duration::from_millis(250)));
+        assert!(graphics.lost(2, false, now));
+        assert_eq!(graphics.deadline, Some(now + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn stopped_editor_can_show_the_reason_but_waits_longer_after_another_loss() {
+        let mut graphics = Graphics::default();
+        let start = PollInstant::now();
+        assert!(graphics.lost(3, true, start));
+        let first = start + Duration::from_millis(250);
+        assert!(graphics.retry(first));
+        graphics.failed(first, true, "no card".into());
+        let second = first + Duration::from_secs(16);
+        assert!(graphics.retry(second));
+        graphics.ready();
+        assert!(graphics.lost(4, true, second));
+        assert_eq!(graphics.deadline, Some(second + Duration::from_secs(16)));
+    }
 
     #[test]
     fn display_cadence_coalesces_bursts_without_drifting_or_catching_up() {

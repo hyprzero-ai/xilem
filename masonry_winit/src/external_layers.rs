@@ -482,6 +482,13 @@ struct Overlay {
 
 #[cfg(target_os = "macos")]
 impl NativeLayers {
+    /// The view keeps these layers alive even after the window surface goes.
+    pub(crate) fn detach(&self) {
+        for external in &self.layers {
+            external.layer.layer.removeFromSuperlayer();
+        }
+    }
+
     /// Whether the window shows no native layer.
     pub(crate) fn is_empty(&self) -> bool {
         self.layers.is_empty()
