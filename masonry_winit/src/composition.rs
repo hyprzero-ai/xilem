@@ -359,6 +359,15 @@ impl Solid {
                 color_space: wgpu::SurfaceColorSpace::Auto,
             },
         );
+        // On a lost device wgpu reports nothing here, and asking the surface
+        // for a texture then panics.
+        #[allow(unsafe_code, reason = "only looks for the DX12 swap chain")]
+        // SAFETY: the surface is only read, while `surface` is alive.
+        let configured = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
+            .is_some_and(|surface| surface.swap_chain().is_some());
+        if !configured {
+            return Err("the surface of a layer's colour has no swap chain".into());
+        }
         Ok(Self {
             surface,
             content,

@@ -176,7 +176,15 @@ pub trait AppDriver {
 
     /// A window could not acquire a frame. Check the device before reporting
     /// a graphics loss. A surface can fail while the device is healthy.
-    fn on_surface_lost(&mut self, _device: &wgpu::Device) {}
+    ///
+    /// Return `true` to have window surfaces of this device made again. Only a
+    /// driver that also advances [`graphics_generation`](Self::graphics_generation)
+    /// after a loss may do so: on a lost device a new surface cannot be
+    /// configured, and wgpu panics when a frame is then asked of it. With
+    /// `false` the window keeps its last picture. Asked once per device.
+    fn on_surface_lost(&mut self, _device: &wgpu::Device) -> bool {
+        false
+    }
 
     /// Supply an application renderer for a prepared frame on the window's device.
     /// Returning `None` selects Masonry's configured backend.

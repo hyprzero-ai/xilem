@@ -65,14 +65,24 @@ pub(crate) struct DeviceHandle {
     pub(crate) adapter: wgpu::Adapter,
     pub device: Device,
     pub queue: wgpu::Queue,
-    surface_lost: std::cell::Cell<bool>,
+    /// The driver's answer to [`AppDriver::on_surface_lost`], once asked.
+    surface_lost: std::cell::Cell<Option<bool>>,
 }
 
 impl DeviceHandle {
-    pub(crate) fn surface_lost(&self, driver: &mut dyn AppDriver) {
-        if !self.surface_lost.replace(true) {
-            driver.on_surface_lost(&self.device);
+    /// Whether the driver wants lost window surfaces of this device made again.
+    pub(crate) fn surface_lost(&self, driver: &mut dyn AppDriver) -> bool {
+        if let Some(recreate) = self.surface_lost.get() {
+            return recreate;
         }
+        let recreate = driver.on_surface_lost(&self.device);
+        if !recreate {
+            tracing::error!(
+                "window surface unavailable; this application does not handle graphics loss"
+            );
+        }
+        self.surface_lost.set(Some(recreate));
+        recreate
     }
 }
 
@@ -537,7 +547,7 @@ impl RenderContext {
             adapter,
             device,
             queue,
-            surface_lost: std::cell::Cell::new(false),
+            surface_lost: std::cell::Cell::new(None),
         };
         self.devices.push(device_handle);
         Ok(self.devices.len() - 1)

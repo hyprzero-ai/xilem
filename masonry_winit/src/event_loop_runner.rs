@@ -1399,7 +1399,10 @@ impl MasonryState {
             let _span = tracing::info_span!("Updating accessibility tree").entered();
             window.accesskit_adapter.update_if_active(|| tree_update);
         }
-        if surface.lost && generation == app_driver.graphics_generation() {
+        if surface.lost
+            && self.render_cx.devices[surface.dev_id].surface_lost(app_driver)
+            && generation == app_driver.graphics_generation()
+        {
             // A surface can be lost on its own. Recreate just this window's
             // surface, leaving other windows and the graphics device intact.
             self.surfaces.remove(&handle_id);
@@ -1435,9 +1438,6 @@ impl MasonryState {
             Self::acquire_surface_texture(surface, window, render_cx)
         });
         let Some(surface_texture) = acquired else {
-            if surface.lost {
-                render_cx.devices[dev_id].surface_lost(app_driver);
-            }
             return false;
         };
 
